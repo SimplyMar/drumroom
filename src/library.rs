@@ -17,6 +17,7 @@ const RECENT_LIMIT: usize = 12;
 #[serde(default)]
 pub struct Library {
     pub recent: Vec<SessionInfo>,
+    pub songs: Vec<SessionInfo>,
     pub setlist: Vec<SessionInfo>,
     progress: BTreeMap<PathBuf, Progress>,
 }

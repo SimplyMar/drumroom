@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod demo;
 mod export;
 mod grid;
 mod library;
@@ -55,16 +56,17 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let demo = arguments.first().is_some_and(|arg| arg == "--demo");
     eframe::run_native(
-        "Drumless IEM Studio",
+        "Drumroom",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1320.0, 790.0])
+                .with_inner_size([1250.0, 730.0])
                 .with_min_inner_size([1060.0, 740.0]),
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         },
-        Box::new(move |context| Ok(Box::new(ui::Studio::new(context, open)))),
+        Box::new(move |context| Ok(Box::new(ui::Studio::new(context, open, demo)))),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }

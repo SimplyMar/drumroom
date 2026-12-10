@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, OutputDevice, PlaybackProgress, Transport},
+    audio::{self, OutputBus, OutputDevice, PlaybackProgress, Transport},
     export,
     grid::{self, GridEdit},
     library,
@@ -20,14 +20,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHASSIS: Color32 = Color32::from_rgb(25, 26, 28);
-const DECK: Color32 = Color32::from_rgb(35, 36, 39);
-const PLOT: Color32 = Color32::from_rgb(20, 21, 23);
-const BORDER: Color32 = Color32::from_rgb(53, 55, 59);
-const GRID: Color32 = Color32::from_rgb(41, 43, 46);
-const INK: Color32 = Color32::from_rgb(244, 240, 231);
-const MUTED: Color32 = Color32::from_rgb(185, 182, 174);
-const AMBER: Color32 = Color32::from_rgb(245, 194, 114);
+const CHASSIS: Color32 = Color32::from_rgb(16, 23, 27);
+const DECK: Color32 = Color32::from_rgb(25, 35, 40);
+const PLOT: Color32 = Color32::from_rgb(13, 20, 24);
+const BORDER: Color32 = Color32::from_rgb(58, 76, 83);
+const GRID: Color32 = Color32::from_rgb(42, 56, 63);
+const INK: Color32 = Color32::from_rgb(237, 246, 243);
+const MUTED: Color32 = Color32::from_rgb(170, 188, 190);
+const ACCENT: Color32 = Color32::from_rgb(132, 227, 192);
 const RED: Color32 = Color32::from_rgb(255, 154, 135);
 const HEAD: f32 = 184.0;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(4);
@@ -35,7 +35,7 @@ const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(4);
 enum Event {
     Outputs(anyhow::Result<Vec<OutputDevice>>),
     Progress(Progress),
-    Loaded(anyhow::Result<Box<Session>>),
+    Loaded(anyhow::Result<SessionInfo>),
     Opened(anyhow::Result<(Box<Session>, PlaybackProgress, SessionInfo)>),
     Saved(anyhow::Result<SessionInfo>),
     Setlist(Vec<anyhow::Result<SessionInfo>>),
@@ -52,6 +52,8 @@ struct Edit {
 pub struct Studio {
     state: Arc<Transport>,
     stream: Option<cpal::Stream>,
+    second_output: Option<(String, cpal::Stream)>,
+    second_events: mpsc::Receiver<String>,
     device: String,
     channels: u16,
     audio_error: Option<String>,
@@ -67,6 +69,7 @@ pub struct Studio {
     next_autosave: Instant,
     library_error: Option<String>,
     show_setlist: bool,
+    show_songs: bool,
     grid_edit: Option<GridEdit>,
     grid_selected: Option<usize>,
     url: String,
@@ -86,17 +89,30 @@ pub struct Studio {
 }
 
 impl Studio {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<Source>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<Source>, demo: bool) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(INK);
         visuals.panel_fill = CHASSIS;
         visuals.window_fill = DECK;
         visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
         visuals.extreme_bg_color = PLOT;
-        visuals.selection.bg_fill = Color32::from_rgb(93, 73, 47);
+        visuals.selection.bg_fill = Color32::from_rgb(42, 92, 79);
         visuals.widgets.inactive.weak_bg_fill = DECK;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 59, 56);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 62, 67);
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(root) = std::env::var_os("SystemRoot")
+            && let Ok(font) = std::fs::read(PathBuf::from(root).join("Fonts/segoeui.ttf"))
+        {
+            fonts.font_data.insert(
+                "Segoe UI".into(),
+                Arc::new(egui::FontData::from_owned(font)),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "Segoe UI".into());
+            }
+        }
+        cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx.style_mut(|style| {
             style.spacing.item_spacing = vec2(8.0, 8.0);
@@ -119,6 +135,8 @@ impl Studio {
         let mut app = Self {
             state,
             stream: None,
+            second_output: None,
+            second_events: mpsc::channel().1,
             device: "No output connected".into(),
             channels: 0,
             audio_error: None,
@@ -137,6 +155,7 @@ impl Studio {
             next_autosave: Instant::now() + AUTOSAVE_INTERVAL,
             library_error: None,
             show_setlist: false,
+            show_songs: false,
             grid_edit: None,
             grid_selected: None,
             url: String::new(),
@@ -166,6 +185,8 @@ impl Studio {
         app.scan_outputs(&cc.egui_ctx);
         if let Some(source) = open {
             app.load(&cc.egui_ctx, source);
+        } else if demo {
+            app.open_demo();
         }
         app
     }
@@ -174,10 +195,11 @@ impl Studio {
         self.state.stop_sound_check();
         let (tx, events) = mpsc::channel();
         let ctx = ctx.clone();
-        let (stream, channels) = output.open(self.state.clone(), move |error| {
-            let _ = tx.send(error.to_string());
-            ctx.request_repaint();
-        })?;
+        let (stream, channels) =
+            output.open(self.state.clone(), OutputBus::Main, move |error| {
+                let _ = tx.send(error.to_string());
+                ctx.request_repaint();
+            })?;
         let playing = self.state.playing.swap(false, Relaxed);
         if let Err(error) = stream.play() {
             self.state.playing.store(playing, Relaxed);
@@ -186,11 +208,37 @@ impl Studio {
         // Join the old callback before restoring the playhead on the new stream.
         drop(self.stream.replace(stream));
         self.state.seek_to(self.state.cursor.load(Relaxed));
+        if self
+            .second_output
+            .as_ref()
+            .is_some_and(|(name, _)| *name == output.name)
+        {
+            self.second_output = None;
+        }
         self.device = output.name;
         self.channels = channels;
         self.audio_error = None;
         self.audio_events = events;
         self.state.playing.store(playing, Relaxed);
+        Ok(())
+    }
+
+    fn switch_second_output(
+        &mut self,
+        ctx: &egui::Context,
+        output: OutputDevice,
+    ) -> anyhow::Result<()> {
+        let (tx, events) = mpsc::channel();
+        let ctx = ctx.clone();
+        let (stream, _) = output.open(self.state.clone(), OutputBus::Second, move |error| {
+            let _ = tx.send(error.to_string());
+            ctx.request_repaint();
+        })?;
+        stream.play()?;
+        self.second_output = Some((output.name, stream));
+        self.second_events = events;
+        self.state.set_split(false);
+        self.notice.clear();
         Ok(())
     }
 
@@ -208,7 +256,61 @@ impl Studio {
 
     fn output_menu(&mut self, ui: &mut Ui) {
         let menu = ui.menu_button("Output", |ui| {
-            ui.label(format!("Current output: {}", self.device));
+            ui.label(format!("Main: {}", self.device));
+            let mut selected = None;
+            let mut disconnect = false;
+            ui.horizontal(|ui| {
+                ui.label("Second output");
+                egui::ComboBox::from_id_salt("second-audio-device")
+                    .selected_text(self.second_output.as_ref().map_or("None", |(name, _)| name))
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        if ui.button("None").clicked() {
+                            disconnect = true;
+                            ui.close_menu();
+                        }
+                        if let Some(Ok(devices)) = &self.outputs {
+                            for device in devices.iter().filter(|device| device.name != self.device)
+                            {
+                                if ui.button(&device.name).clicked() {
+                                    selected = Some(device.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    });
+            });
+            let realtek_pair = match self.device.as_str() {
+                "Headphones (Realtek(R) Audio)" => Some("Speakers (Realtek(R) Audio)"),
+                "Speakers (Realtek(R) Audio)" => Some("Headphones (Realtek(R) Audio)"),
+                _ => None,
+            };
+            let companion = realtek_pair.and_then(|name| {
+                self.outputs
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .find(|device| device.name == name)
+            });
+            if let Some(device) = companion
+                && self
+                    .second_output
+                    .as_ref()
+                    .is_none_or(|(name, _)| name != &device.name)
+                && ui.button("Use Realtek speakers + headphones").clicked()
+            {
+                selected = Some(device.clone());
+                ui.close_menu();
+            }
+            if disconnect {
+                self.second_output = None;
+            }
+            if let Some(device) = selected {
+                if let Err(error) = self.switch_second_output(ui.ctx(), device) {
+                    self.notice = format!("Could not open second output: {error:#}");
+                }
+            }
             ui.separator();
             self.sound_check(ui);
             ui.separator();
@@ -356,14 +458,33 @@ impl Studio {
     }
 
     fn load(&mut self, ctx: &egui::Context, source: Source) {
-        self.pause_for_load();
-        self.edit = None;
         let retry = source.clone();
         let settings = self.settings;
         self.task(ctx, move |report| {
-            Event::Loaded(pipeline::process(&source, settings, report).map(Box::new))
+            Event::Loaded((|| {
+                let session = pipeline::process(&source, settings, report)?;
+                let songs = pipeline::root().join("songs");
+                std::fs::create_dir_all(&songs)?;
+                let folder = tempfile::Builder::new().prefix("song-").tempdir_in(songs)?;
+                let info = project::save(
+                    &folder.path().join("session.iem"),
+                    &session,
+                    Transport::new().progress(),
+                )?;
+                let _ = folder.keep();
+                Ok(info)
+            })())
         });
         self.source = Some(retry);
+    }
+
+    fn open_demo(&mut self) {
+        self.save_progress();
+        self.install_session(Box::new(crate::demo::session()));
+        self.state.mute_mask.store(2, Relaxed);
+        self.state.solo_mask.store(0, Relaxed);
+        self.state.expanded.store(false, Relaxed);
+        self.notice = "Demo ready".into();
     }
 
     fn open_project(&mut self, ctx: &egui::Context) {
@@ -608,10 +729,12 @@ impl Studio {
                     self.progress = Some(progress);
                     continue;
                 }
-                Event::Loaded(result) => result.map(|session| {
-                    self.save_progress();
-                    self.install_session(session);
-                    self.notice = "Session ready".into();
+                Event::Loaded(result) => result.map(|song| {
+                    self.library.data.songs.insert(0, song);
+                    self.library.persist();
+                    self.show_songs = true;
+                    self.show_setlist = false;
+                    self.notice = "Song ready in Songs".into();
                 }),
                 Event::Opened(result) => result.map(|(session, progress, project)| {
                     self.save_progress();
@@ -640,7 +763,7 @@ impl Studio {
                     error.map_or(Ok(()), Err)
                 }
                 Event::Grid(result) => result.map(|session| {
-                    self.state.session.store(Some(session));
+                    self.state.update_session(session);
                     self.notice = "Click and cues updated · Save session to keep grid edits".into();
                 }),
                 Event::Cues(result) => result.map(|(markers, audio)| {
@@ -661,6 +784,10 @@ impl Studio {
             self.busy = false;
             self.progress = None;
             self.error = result.err().map(|error| format!("{error:#}"));
+        }
+        if let Ok(error) = self.second_events.try_recv() {
+            self.second_output = None;
+            self.notice = format!("Second output disconnected: {error}");
         }
         if let Ok(error) = self.audio_events.try_recv() {
             self.state.stop_sound_check();
@@ -716,7 +843,7 @@ impl Studio {
     }
 
     fn session_menu(&mut self, ui: &mut Ui, session: Option<&Arc<Session>>) {
-        ui.menu_button("Session", |ui| {
+        ui.menu_button("Project", |ui| {
             ui.set_min_width(190.0);
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.menu_button("Import song", |ui| {
@@ -726,6 +853,10 @@ impl Studio {
                 if ui.button("Open saved session…").clicked() {
                     ui.close_menu();
                     self.open_project(ui.ctx());
+                }
+                if ui.button("Open practice demo").clicked() {
+                    ui.close_menu();
+                    self.open_demo();
                 }
                 ui.separator();
                 ui.add_enabled_ui(session.is_some(), |ui| {
@@ -840,7 +971,7 @@ impl Studio {
     fn header(&mut self, ui: &mut Ui, session: Option<&Arc<Session>>) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-            ui.painter().rect_filled(r, 4, AMBER);
+            ui.painter().rect_filled(r, 4, ACCENT);
             for (i, height) in [6.0, 16.0, 11.0, 5.0].into_iter().enumerate() {
                 let x = r.left() + 7.0 + i as f32 * 5.0;
                 ui.painter().line_segment(
@@ -851,13 +982,25 @@ impl Studio {
                     Stroke::new(2.0_f32, CHASSIS),
                 );
             }
-            ui.label(RichText::new("Drumless IEM Studio").size(21.0).strong());
+            ui.label(RichText::new("Drumroom").size(22.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.activity_menu(ui, "Activity");
                 self.settings_menu(ui);
                 self.output_menu(ui);
                 self.session_menu(ui, session);
-                ui.toggle_value(&mut self.show_setlist, "Setlist");
+                if ui.toggle_value(&mut self.show_setlist, "Setlist").changed() && self.show_setlist
+                {
+                    self.show_songs = false;
+                }
+                if ui.toggle_value(&mut self.show_songs, "Songs").changed() && self.show_songs {
+                    self.show_setlist = false;
+                }
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.menu_button("Add song", |ui| {
+                        ui.set_min_width(410.0);
+                        self.import_form(ui);
+                    });
+                });
                 if !self.library.data.setlist.is_empty() {
                     let next = self.library.data.next(self.project.as_ref());
                     let button = ui
@@ -929,7 +1072,7 @@ impl Studio {
                 ui.label(
                     RichText::new(clock(time))
                         .font(FontId::monospace(27.0))
-                        .color(AMBER),
+                        .color(ACCENT),
                 );
                 ui.vertical(|ui| {
                     ui.label(mono(
@@ -937,8 +1080,21 @@ impl Studio {
                             .map_or("—.—".into(), |b| format!("{:02}.{}", b.bar, b.count)),
                         INK,
                     ));
-                    ui.label(mono(format!("{:.1} BPM", s.bpm_at(time)), MUTED));
+                    let follow = state.follow_tempo.load(Relaxed);
+                    let fixed_bpm = state.fixed_click.load().as_ref().map(|click| click.bpm);
+                    let bpm = fixed_bpm
+                        .filter(|_| !follow)
+                        .unwrap_or_else(|| s.bpm_at(time));
+                    ui.label(mono(format!("{bpm:.1} BPM"), MUTED));
                 });
+                let mut follow = state.follow_tempo.load(Relaxed);
+                egui::ComboBox::from_id_salt("click-tempo")
+                    .selected_text(if follow { "Follow song" } else { "Fixed BPM" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut follow, false, "Fixed BPM");
+                        ui.selectable_value(&mut follow, true, "Follow song");
+                    });
+                state.follow_tempo.store(follow, Relaxed);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut split = state.split.load(Relaxed);
                     egui::ComboBox::from_id_salt("routing")
@@ -960,7 +1116,7 @@ impl Studio {
                             ui.horizontal(|ui| {
                                 ui.label(mono(channel, MUTED));
                                 let (r, _) =
-                                    ui.allocate_exact_size(vec2(46.0, 5.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(62.0, 5.0), Sense::hover());
                                 meter(
                                     ui,
                                     r,
@@ -1051,7 +1207,7 @@ impl Studio {
                     if let Some(index) = self.grid_selected {
                         ui.label(mono(
                             format!("Beat at {}", clock(edit.time(reference, index).max(0.0))),
-                            AMBER,
+                            ACCENT,
                         ));
                     }
                     ui.add_enabled_ui(!edit.anchors.is_empty(), |ui| {
@@ -1279,7 +1435,7 @@ impl Studio {
                 let at = x(edit.time(reference, index));
                 plot.line_segment(
                     [pos2(at, all.top() + 26.0), pos2(at, all.bottom())],
-                    Stroke::new(1.0_f32, AMBER),
+                    Stroke::new(1.0_f32, ACCENT),
                 );
             }
         }
@@ -1293,7 +1449,7 @@ impl Studio {
             if time >= start && time <= end || self.drag.is_some_and(|(j, _)| i == j) {
                 let at = x(time).clamp(timeline.left(), timeline.right() - 8.0);
                 let tint = if self.selected == Some(i) {
-                    AMBER
+                    ACCENT
                 } else if marker.drum_event {
                     color(1)
                 } else {
@@ -1396,7 +1552,7 @@ impl Studio {
                 pos2(all.left() + if track >= 4 { 41.0 } else { 27.0 }, middle),
                 Align2::LEFT_CENTER,
                 if track == 0 {
-                    "Music (Minus One)"
+                    "Minus One"
                 } else {
                     NAMES[track]
                 },
@@ -1451,7 +1607,7 @@ impl Studio {
         let cursor = x(self.time(s));
         plot.line_segment(
             [pos2(cursor, all.top()), pos2(cursor, all.bottom())],
-            Stroke::new(1.3_f32, AMBER),
+            Stroke::new(1.3_f32, ACCENT),
         );
         painter.rect_stroke(all, 4, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
     }
@@ -1460,13 +1616,30 @@ impl Studio {
         let tracks = visible_tracks(self.state.expanded.load(Relaxed));
         deck().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Monitor mixer").size(16.0).strong());
+                ui.label(RichText::new("Mixer").size(16.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button(format!("{} routing", NAMES[self.track]), |ui| {
+                        for (bus, label) in [
+                            (OutputBus::Main, "Main output"),
+                            (OutputBus::Second, "Second output"),
+                        ] {
+                            let mask = &self.state.routes[bus as usize];
+                            let bit = 1 << self.track;
+                            let mut selected = mask.load(Relaxed) & bit != 0;
+                            if ui.checkbox(&mut selected, label).changed() {
+                                mask.fetch_xor(bit, Relaxed);
+                            }
+                        }
+                    });
                     ui.label(mono(
                         if self.state.split.load(Relaxed) {
                             "L  Music / FOH     R  Music + monitor / IEM"
                         } else {
-                            "L + R  Stereo monitor"
+                            if self.second_output.is_some() {
+                                "Two stereo outputs"
+                            } else {
+                                "Stereo monitor"
+                            }
                         },
                         MUTED,
                     ));
@@ -1484,13 +1657,13 @@ impl Studio {
     }
 
     fn strip(&mut self, ui: &mut Ui, i: usize, width: f32) {
-        let (r, _) = ui.allocate_exact_size(vec2(width, 117.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(width, 100.0), Sense::hover());
         let tint = color(i);
         ui.painter().rect_filled(
             r,
             4,
             if self.track == i {
-                Color32::from_rgb(48, 47, 43)
+                Color32::from_rgb(33, 54, 57)
             } else {
                 PLOT
             },
@@ -1508,13 +1681,6 @@ impl Studio {
             ),
             StrokeKind::Inside,
         );
-        ui.painter().line_segment(
-            [
-                r.left_top() + vec2(5.0, 1.0),
-                r.right_top() + vec2(-5.0, 1.0),
-            ],
-            Stroke::new(2.0_f32, tint),
-        );
         let mut cell = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(i)
@@ -1522,24 +1688,21 @@ impl Studio {
                 .layout(Layout::top_down(Align::Min)),
         );
         cell.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        if cell
-            .add(Button::new(RichText::new(NAMES[i]).size(13.0).strong()).frame(false))
-            .clicked()
-        {
-            self.track = i;
-        }
+        cell.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.5, tint);
+            let name = RichText::new(NAMES[i]).size(14.0).strong();
+            if ui.add(Button::new(name).frame(false)).clicked() {
+                self.track = i;
+            }
+        });
         let mut db = audio::db(f32::from_bits(self.state.gain[i].load(Relaxed))).max(-60.0);
         let peak = f32::from_bits(self.state.peaks[i].load(Relaxed));
-        cell.horizontal_top(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(8.0, 68.0), Sense::hover());
-            meter(ui, rect, peak, tint, true);
-            ui.spacing_mut().slider_width = 69.0;
+        cell.horizontal(|ui| {
+            let control_width = (ui.available_width() - 61.0).max(30.0);
+            ui.spacing_mut().slider_width = control_width;
             if ui
-                .add(
-                    egui::Slider::new(&mut db, -60.0..=6.0)
-                        .vertical()
-                        .show_value(false),
-                )
+                .add(egui::Slider::new(&mut db, -60.0..=6.0).show_value(false))
                 .on_hover_text(format!("{} volume", NAMES[i]))
                 .changed()
             {
@@ -1551,42 +1714,44 @@ impl Studio {
                 };
                 self.state.gain[i].store(gain.to_bits(), Relaxed);
             }
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    for (key, hint, mask) in [
-                        ("M", "Mute", &self.state.mute_mask),
-                        ("S", "Solo", &self.state.solo_mask),
-                    ] {
-                        if ui
-                            .add_sized(
-                                vec2(24.0, 22.0),
-                                Button::new(key).selected(mask.load(Relaxed) & (1 << i) != 0),
-                            )
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            self.track = i;
-                            mask.fetch_xor(1 << i, Relaxed);
-                        }
-                    }
-                });
-                ui.label(mono(
-                    if db <= -60.0 {
-                        "−∞ dB".into()
-                    } else {
-                        format!("{db:+.1} dB")
-                    },
-                    INK,
-                ));
+            ui.label(mono(
+                if db <= -60.0 {
+                    "−∞ dB".into()
+                } else {
+                    format!("{db:+.1} dB")
+                },
+                INK,
+            ));
+        });
+        let (rect, _) = cell.allocate_exact_size(vec2(cell.available_width(), 5.0), Sense::hover());
+        meter(&cell, rect, peak, tint, false);
+        cell.horizontal(|ui| {
+            for (key, hint, mask) in [
+                ("M", "Mute", &self.state.mute_mask),
+                ("S", "Solo", &self.state.solo_mask),
+            ] {
+                if ui
+                    .add_sized(
+                        vec2(24.0, 21.0),
+                        Button::new(key).selected(mask.load(Relaxed) & (1 << i) != 0),
+                    )
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.track = i;
+                    mask.fetch_xor(1 << i, Relaxed);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(mono(
                     if peak <= 0.0001 {
-                        "PK  −∞".into()
+                        "−∞ dBFS".into()
                     } else {
-                        format!("PK {:>4.1}", audio::db(peak))
+                        format!("{:.1} dBFS", audio::db(peak))
                     },
                     if peak >= 1.0 { RED } else { MUTED },
                 ))
-                .on_hover_text("Post-fader peak (dBFS)");
+                .on_hover_text("Post-fader peak");
             });
         });
     }
@@ -1597,15 +1762,15 @@ impl Studio {
                 let width = (ui.available_width() - 118.0).max(180.0);
                 let edit = ui.add_sized(
                     vec2(width, 35.0),
-                    egui::TextEdit::singleline(&mut self.url).hint_text("Paste a YouTube link"),
+                    egui::TextEdit::singleline(&mut self.url)
+                        .hint_text("Paste a YouTube or YouTube Music link"),
                 );
-                let load = ui
-                    .add_sized(vec2(105.0, 35.0), action("Load song"))
-                    .clicked();
+                let load = ui.add_sized(vec2(105.0, 35.0), action("Process")).clicked();
                 if load || (edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))) {
                     match pipeline::parse_source(self.url.trim()) {
                         Ok(source @ Source::Youtube(_)) => {
                             ui.close_menu();
+                            self.url.clear();
                             self.load(ui.ctx(), source);
                         }
                         Ok(Source::File(_)) => {
@@ -1628,6 +1793,33 @@ impl Studio {
                 ui.label(mono("WAV / FLAC / MP3", MUTED));
             });
         });
+    }
+
+    fn songs(&mut self, ui: &mut Ui) {
+        ui.heading("Songs");
+        ui.add_space(8.0);
+        if self.library.data.songs.is_empty() {
+            ui.label(RichText::new("Processed songs will appear here.").color(MUTED));
+            return;
+        }
+        let mut path = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for song in &self.library.data.songs {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.busy, Button::new("Open")).clicked() {
+                        path = Some(song.path.clone());
+                    }
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&song.title).strong()).truncate());
+                        ui.label(mono(session_details(song), MUTED));
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if let Some(path) = path {
+            self.open_path(ui.ctx(), path);
+        }
     }
 
     fn recent_sessions(&mut self, ui: &mut Ui) {
@@ -1692,18 +1884,18 @@ impl Studio {
                 }
                 self.activity_menu(ui, "View activity");
             } else {
+                ui.label(RichText::new("Load your first song").size(36.0).strong());
                 ui.label(
-                    RichText::new("Start a practice session")
-                        .size(32.0)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new("Import a song to separate its drums and build your IEM mix.")
+                    RichText::new("Separate the drums, set the click, and build your monitor mix.")
                         .size(15.0)
                         .color(MUTED),
                 );
                 ui.add_space(14.0);
                 ui.allocate_ui(vec2(width, 80.0), |ui| self.import_form(ui));
+                if ui.button("Open practice demo").clicked() {
+                    self.open_demo();
+                }
+                ui.add_space(12.0);
                 if !self.library.data.recent.is_empty() {
                     ui.allocate_ui_with_layout(
                         vec2(width, ui.available_height()),
@@ -1738,7 +1930,7 @@ impl Studio {
             && let Some(p) = &self.progress
         {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(p.stage).color(AMBER).strong());
+                ui.label(RichText::new(p.stage).color(ACCENT).strong());
                 if let Some(value) = p.fraction {
                     ui.add(
                         egui::ProgressBar::new(value)
@@ -1774,7 +1966,7 @@ impl Studio {
                 ui.separator();
                 ui.label(mono(
                     format!("Sound Check · {}", preview.test.label()),
-                    AMBER,
+                    ACCENT,
                 ));
             }
             if let Some(path) = &self.export_path
@@ -1878,6 +2070,13 @@ impl eframe::App for Studio {
                 .frame(base(8.0))
                 .show(ctx, |ui| self.mixer(ui));
         }
+        if self.show_songs {
+            egui::SidePanel::right("songs")
+                .resizable(false)
+                .exact_width(246.0)
+                .frame(base(14.0))
+                .show(ctx, |ui| self.songs(ui));
+        }
         if self.show_setlist {
             egui::SidePanel::right("setlist")
                 .resizable(false)
@@ -1956,7 +2155,7 @@ fn option<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices:
 }
 
 fn action(label: &str) -> Button<'_> {
-    Button::new(RichText::new(label).strong().color(CHASSIS)).fill(AMBER)
+    Button::new(RichText::new(label).strong().color(CHASSIS)).fill(ACCENT)
 }
 
 fn base(margin: f32) -> egui::Frame {

@@ -148,7 +148,7 @@ pub fn root() -> PathBuf {
             std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
-                .join("Drumless IEM Studio")
+                .join("Drumroom")
         })
 }
 
@@ -160,10 +160,11 @@ fn app_dir() -> Option<PathBuf> {
 }
 
 fn bundled_tools_path() -> Option<(PathBuf, std::ffi::OsString)> {
-    let tools = app_dir()?.join("tools");
-    if !tools.is_dir() {
-        return None;
-    }
+    let tools = [app_dir(), installed_runtime()]
+        .into_iter()
+        .flatten()
+        .map(|root| root.join("tools"))
+        .find(|path| path.is_dir())?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(tools.clone()).chain(std::env::split_paths(&path));
     Some((tools, std::env::join_paths(paths).ok()?))
@@ -181,14 +182,27 @@ fn media_command(program: &str) -> Command {
     command(program)
 }
 
+fn installed_runtime() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("Programs").join("Drumless IEM Studio"))
+}
+
 fn worker_dir() -> PathBuf {
     std::env::var_os("DRUMLESS_WORKER")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let sibling = app_dir().map(|p| p.join("worker"));
-            sibling
-                .filter(|p| p.join("worker.py").is_file())
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("worker"))
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("worker");
+            app_dir()
+                .map(|path| path.join("worker"))
+                .into_iter()
+                .chain(std::iter::once(source.clone()))
+                .chain(installed_runtime().map(|path| path.join("worker")))
+                .find(|path| {
+                    path.join("python/python.exe").is_file()
+                        || path.join(".venv/Scripts/python.exe").is_file()
+                })
+                .unwrap_or(source)
         })
 }
 

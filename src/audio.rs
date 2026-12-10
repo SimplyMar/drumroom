@@ -13,6 +13,17 @@ use std::sync::{
 };
 
 const NO_SEEK: u64 = u64::MAX;
+const ALL_TRACKS: u32 = (1 << TRACKS) - 1;
+
+fn all_routes() -> [u32; 2] {
+    [ALL_TRACKS; 2]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum OutputBus {
+    Main = 0,
+    Second = 1,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct PlaybackProgress {
@@ -22,6 +33,10 @@ pub struct PlaybackProgress {
     pub looping: bool,
     pub split: bool,
     pub expanded: bool,
+    #[serde(default)]
+    pub follow_tempo: bool,
+    #[serde(default = "all_routes")]
+    pub routes: [u32; 2],
     pub mute_mask: u32,
     pub solo_mask: u32,
     pub gain: [f32; TRACKS],
@@ -33,11 +48,15 @@ pub struct Transport {
     pub playing: AtomicBool,
     pub split: AtomicBool,
     pub expanded: AtomicBool,
+    pub follow_tempo: AtomicBool,
+    pub fixed_click: ArcSwapOption<FixedClick>,
     pub looping: AtomicBool,
     pub loop_a: AtomicU64,
     pub loop_b: AtomicU64,
     pub cursor: AtomicU64,
     pub seek: AtomicU64,
+    second_seek: AtomicU64,
+    pub routes: [AtomicU32; 2],
     pub mute_mask: AtomicU32,
     pub solo_mask: AtomicU32,
     pub gain: [AtomicU32; TRACKS],
@@ -53,11 +72,15 @@ impl Transport {
             playing: false.into(),
             split: false.into(),
             expanded: false.into(),
+            follow_tempo: false.into(),
+            fixed_click: ArcSwapOption::empty(),
             looping: false.into(),
             loop_a: 0.into(),
             loop_b: 0.into(),
             cursor: 0.into(),
             seek: NO_SEEK.into(),
+            second_seek: NO_SEEK.into(),
+            routes: all_routes().map(AtomicU32::new),
             mute_mask: 2.into(),
             solo_mask: 0.into(),
             gain: [1.0_f32, 0.8, 0.4, 0.7, 1.0, 1.0, 1.0].map(|v| v.to_bits().into()),
@@ -73,12 +96,20 @@ impl Transport {
         self.loop_a.store(0, Relaxed);
         self.loop_b.store(session.frames as u64, Relaxed);
         self.seek_to(0);
+        self.follow_tempo.store(false, Relaxed);
+        self.update_session(session);
+    }
+
+    pub fn update_session(&self, session: Arc<Session>) {
+        self.fixed_click
+            .store(FixedClick::from_session(&session).map(Arc::new));
         self.session.store(Some(session));
     }
 
     pub fn seek_to(&self, frame: u64) {
         self.cursor.store(frame, Relaxed);
         self.seek.store(frame, Relaxed);
+        self.second_seek.store(frame, Relaxed);
     }
 
     pub fn stop(&self) {
@@ -115,6 +146,8 @@ impl Transport {
             looping: self.looping.load(Relaxed),
             split: self.split.load(Relaxed),
             expanded: self.expanded.load(Relaxed),
+            follow_tempo: self.follow_tempo.load(Relaxed),
+            routes: self.routes.each_ref().map(|route| route.load(Relaxed)),
             mute_mask: self.mute_mask.load(Relaxed),
             solo_mask: self.solo_mask.load(Relaxed),
             gain: self
@@ -132,6 +165,10 @@ impl Transport {
         self.looping.store(progress.looping && a < b, Relaxed);
         self.set_split(progress.split);
         self.expanded.store(progress.expanded, Relaxed);
+        self.follow_tempo.store(progress.follow_tempo, Relaxed);
+        for (route, mask) in self.routes.iter().zip(progress.routes) {
+            route.store(mask & ALL_TRACKS, Relaxed);
+        }
         self.mute_mask.store(progress.mute_mask, Relaxed);
         self.solo_mask.store(progress.solo_mask, Relaxed);
         for (gain, stored) in self.gain.iter().zip(progress.gain) {
@@ -156,16 +193,27 @@ impl OutputDevice {
     pub fn open(
         &self,
         transport: Arc<Transport>,
+        bus: OutputBus,
         errors: impl FnMut(cpal::StreamError) + Send + 'static,
     ) -> Result<(cpal::Stream, u16)> {
         let settings = self.device.default_output_config()?;
         let config = settings.config();
         let stream = match settings.sample_format() {
-            cpal::SampleFormat::F32 => stream::<f32>(&self.device, &config, transport, errors)?,
-            cpal::SampleFormat::F64 => stream::<f64>(&self.device, &config, transport, errors)?,
-            cpal::SampleFormat::I16 => stream::<i16>(&self.device, &config, transport, errors)?,
-            cpal::SampleFormat::I32 => stream::<i32>(&self.device, &config, transport, errors)?,
-            cpal::SampleFormat::U16 => stream::<u16>(&self.device, &config, transport, errors)?,
+            cpal::SampleFormat::F32 => {
+                stream::<f32>(&self.device, &config, transport, bus, errors)?
+            }
+            cpal::SampleFormat::F64 => {
+                stream::<f64>(&self.device, &config, transport, bus, errors)?
+            }
+            cpal::SampleFormat::I16 => {
+                stream::<i16>(&self.device, &config, transport, bus, errors)?
+            }
+            cpal::SampleFormat::I32 => {
+                stream::<i32>(&self.device, &config, transport, bus, errors)?
+            }
+            cpal::SampleFormat::U16 => {
+                stream::<u16>(&self.device, &config, transport, bus, errors)?
+            }
             other => bail!("Unsupported output sample format {other}"),
         };
         Ok((stream, config.channels))
@@ -203,6 +251,7 @@ fn stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     transport: Arc<Transport>,
+    bus: OutputBus,
     errors: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
@@ -210,12 +259,18 @@ where
 {
     let channels = config.channels as usize;
     let output_rate = f64::from(config.sample_rate.0);
-    let mut position = 0.0_f64;
+    let mut position = transport.cursor.load(Relaxed) as f64;
+    let main = bus == OutputBus::Main;
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _| {
             let session = transport.session.load();
-            let request = transport.seek.swap(NO_SEEK, Relaxed);
+            let seek = if main {
+                &transport.seek
+            } else {
+                &transport.second_seek
+            };
+            let request = seek.swap(NO_SEEK, Relaxed);
             if request != NO_SEEK {
                 position = request as f64;
             }
@@ -223,25 +278,45 @@ where
             let mut outputs = [0.0_f32; 2];
             let check = transport.sound_check.load();
             if let Some(preview) = check.as_ref().filter(|preview| preview.active()) {
+                if !main {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                }
                 outputs = preview.render(data, channels, output_rate);
             } else if let Some(session) =
                 session.as_ref().filter(|_| transport.playing.load(Relaxed))
             {
-                let mix = Mix::snapshot(&transport);
-                let step = f64::from(session.rate) / output_rate;
+                let mut mix = Mix::snapshot(&transport);
+                mix.route(transport.routes[bus as usize].load(Relaxed));
+                mix.split &= main;
+                let click_grid = transport.fixed_click.load();
+                let fixed = click_grid
+                    .as_deref()
+                    .filter(|_| !transport.follow_tempo.load(Relaxed));
+                let mut step = f64::from(session.rate) / output_rate;
                 let a = transport.loop_a.load(Relaxed) as f64;
                 let b = transport.loop_b.load(Relaxed).min(session.frames as u64) as f64;
                 let looping = transport.looping.load(Relaxed) && a < b;
+                if !main && !looping && request == NO_SEEK {
+                    // Give separate device clocks room for callback jitter, then correct slowly.
+                    let primary = transport.cursor.load(Relaxed) as f64;
+                    let drift = (primary - position) / f64::from(session.rate);
+                    if drift.abs() > 0.025 {
+                        step *= 1.0 + (drift * 0.08).clamp(-0.003, 0.003);
+                    }
+                }
                 for output in data.chunks_exact_mut(channels) {
                     if looping && position >= b {
                         position = a + (position - b) % (b - a);
                     }
                     let signal = if position < session.frames as f64 {
-                        let frame = mix.frame(session, position, &mut peaks);
+                        let frame = mix.frame_with_click(session, position, &mut peaks, fixed);
                         position += step;
                         frame
                     } else {
-                        transport.playing.store(false, Relaxed);
+                        if main {
+                            transport.playing.store(false, Relaxed);
+                        }
                         [0.0; 2]
                     };
                     for (peak, value) in outputs.iter_mut().zip(signal) {
@@ -249,13 +324,16 @@ where
                     }
                     write_frame(output, signal, mix.split);
                 }
-                if transport.seek.load(Relaxed) == NO_SEEK {
+                if main && seek.load(Relaxed) == NO_SEEK {
                     transport
                         .cursor
                         .store((position as u64).min(session.frames as u64), Relaxed);
                 }
             } else {
                 data.fill(T::EQUILIBRIUM);
+            }
+            if !main {
+                return;
             }
             for (target, value) in transport
                 .peaks
@@ -302,6 +380,57 @@ pub(crate) fn route_mix(music: Frame, monitor: Frame, split: bool) -> Frame {
     }
 }
 
+pub struct FixedClick {
+    pub bpm: f64,
+    period: f64,
+    origin: f64,
+    accents: [crate::session::Audio; 2],
+}
+
+impl FixedClick {
+    fn from_session(session: &Session) -> Option<Self> {
+        let first = session
+            .beats
+            .iter()
+            .find(|beat| beat.bar >= 0 && beat.count == 1)?;
+        let mut intervals: Vec<_> = session
+            .beats
+            .windows(2)
+            .filter(|pair| pair[0].bar >= 0)
+            .map(|pair| pair[1].time - pair[0].time)
+            .filter(|seconds| (0.12..=3.0).contains(seconds))
+            .collect();
+        if intervals.is_empty() {
+            return None;
+        }
+        let seconds = crate::session::median(&mut intervals);
+        let pulses = [1, 2].map(|count| {
+            let beat = crate::session::Beat {
+                time: 0.0,
+                bar: 1,
+                count,
+            };
+            crate::session::make_click(&[beat], (session.rate / 20) as usize, session.rate)
+        });
+        Some(Self {
+            bpm: 60.0 / seconds,
+            period: seconds * f64::from(session.rate),
+            origin: first.time * f64::from(session.rate),
+            accents: pulses,
+        })
+    }
+
+    fn sample(&self, position: f64) -> Frame {
+        let from_origin = position - self.origin;
+        let beat = (from_origin / self.period).floor() as i64;
+        let within = (from_origin - beat as f64 * self.period).round() as usize;
+        self.accents[usize::from(beat.rem_euclid(4) != 0)]
+            .get(within)
+            .copied()
+            .unwrap_or([0.0; 2])
+    }
+}
+
 struct Mix {
     gain: [f32; TRACKS],
     split: bool,
@@ -335,7 +464,26 @@ impl Mix {
         }
     }
 
+    fn route(&mut self, routes: u32) {
+        for (i, gain) in self.gain.iter_mut().enumerate() {
+            if routes & (1 << i) == 0 || i >= 4 && routes & 1 == 0 {
+                *gain = 0.0;
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn frame(&self, session: &Session, position: f64, peaks: &mut [f32; TRACKS]) -> Frame {
+        self.frame_with_click(session, position, peaks, None)
+    }
+
+    fn frame_with_click(
+        &self,
+        session: &Session,
+        position: f64,
+        peaks: &mut [f32; TRACKS],
+        fixed: Option<&FixedClick>,
+    ) -> Frame {
         let index = position as usize;
         let fraction = (position - index as f64) as f32;
         let mut music = [0.0; 2];
@@ -345,10 +493,13 @@ impl Mix {
                 continue;
             }
             let samples = &session.tracks[i];
-            let x = samples[index];
-            let y = samples.get(index + 1).copied().unwrap_or(x);
-            let frame =
-                std::array::from_fn::<_, 2, _>(|c| (x[c] + (y[c] - x[c]) * fraction) * gain);
+            let frame = if let Some(click) = fixed.filter(|_| i == 2) {
+                click.sample(position).map(|value| value * gain)
+            } else {
+                let x = samples[index];
+                let y = samples.get(index + 1).copied().unwrap_or(x);
+                std::array::from_fn(|c| (x[c] + (y[c] - x[c]) * fraction) * gain)
+            };
             *peak = peak.max(frame[0].abs()).max(frame[1].abs());
             let bus = if i == 0 || i >= 4 {
                 &mut music
@@ -405,6 +556,38 @@ mod tests {
             tracks,
             waves: std::array::from_fn(|_| vec![]),
         }
+    }
+
+    #[test]
+    fn fixed_click_keeps_the_median_period_on_an_uneven_grid() {
+        let mut s = session();
+        s.beats = [0.2, 0.7, 1.21, 1.71, 2.20]
+            .into_iter()
+            .enumerate()
+            .map(|(i, time)| Beat {
+                time,
+                bar: (i / 4 + 1) as i32,
+                count: (i % 4 + 1) as u32,
+            })
+            .collect();
+        let click = FixedClick::from_session(&s).unwrap();
+        let at = |second| click.sample(second * f64::from(s.rate))[0].abs();
+        assert!((click.bpm - 120.0).abs() < 0.001);
+        assert!(at(1.202) > 0.05);
+        assert_eq!(at(1.26), 0.0);
+    }
+
+    #[test]
+    fn two_output_routes_can_send_backing_and_click_independently() {
+        let s = session();
+        let state = Transport::new();
+        let mut main = Mix::snapshot(&state);
+        let mut second = Mix::snapshot(&state);
+        main.route(1);
+        second.route(1 << 2);
+        let mut peaks = [0.0; TRACKS];
+        assert_eq!(main.frame(&s, 0.0, &mut peaks), [0.20, 0.40]);
+        assert_eq!(second.frame(&s, 0.0, &mut peaks), [0.20, 0.20]);
     }
 
     #[test]

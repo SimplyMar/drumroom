@@ -1,6 +1,6 @@
 [package]
-name = "drumless-iem-studio"
-version = "0.4.1"
+name = "drumroom"
+version = "0.1.0"
 edition = "2024"
 
 [dependencies]

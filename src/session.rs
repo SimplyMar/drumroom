@@ -6,8 +6,8 @@ pub type Frame = [f32; 2];
 pub type Audio = Arc<[Frame]>;
 pub const TRACKS: usize = 7;
 pub const NAMES: [&str; TRACKS] = [
-    "Music",
-    "Original Drums",
+    "Minus One",
+    "Drum Reference",
     "Click",
     "Voice Cues",
     "Bass",
