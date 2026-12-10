@@ -4,6 +4,8 @@ mod audio;
 mod demo;
 mod export;
 mod grid;
+mod instrument;
+mod instrument_ui;
 mod library;
 mod pipeline;
 mod project;

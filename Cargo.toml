@@ -1,6 +1,6 @@
 [package]
 name = "drumroom"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -16,3 +16,6 @@ serde_json = "1"
 sha2 = "0.10"
 url = "2"
 tempfile = "3.20"
+midir = "0.11.2"
+crossbeam-queue = "0.3.12"
+vst3-host = { version = "0.11.3", default-features = false }

@@ -1,3 +1,4 @@
+use crate::instrument::{BLOCK, LiveDrums};
 use crate::session::{Frame, Session, TRACKS};
 use crate::sound_check::{Preview, Test};
 use anyhow::{Context, Result, bail};
@@ -44,6 +45,7 @@ pub struct PlaybackProgress {
 
 pub struct Transport {
     pub session: ArcSwapOption<Session>,
+    pub live: Arc<LiveDrums>,
     pub sound_check: ArcSwapOption<Preview>,
     pub playing: AtomicBool,
     pub split: AtomicBool,
@@ -68,6 +70,7 @@ impl Transport {
     pub fn new() -> Self {
         Self {
             session: ArcSwapOption::empty(),
+            live: Arc::new(LiveDrums::new()),
             sound_check: ArcSwapOption::empty(),
             playing: false.into(),
             split: false.into(),
@@ -195,7 +198,7 @@ impl OutputDevice {
         transport: Arc<Transport>,
         bus: OutputBus,
         errors: impl FnMut(cpal::StreamError) + Send + 'static,
-    ) -> Result<(cpal::Stream, u16)> {
+    ) -> Result<(cpal::Stream, u16, u32)> {
         let settings = self.device.default_output_config()?;
         let config = settings.config();
         let stream = match settings.sample_format() {
@@ -216,7 +219,7 @@ impl OutputDevice {
             }
             other => bail!("Unsupported output sample format {other}"),
         };
-        Ok((stream, config.channels))
+        Ok((stream, config.channels, config.sample_rate.0))
     }
 }
 
@@ -258,7 +261,11 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let output_rate = f64::from(config.sample_rate.0);
+    let rate = config.sample_rate.0;
+    let output_rate = f64::from(rate);
+    let mut live_block = [[0.0; 2]; BLOCK];
+    let mut second_phase = 0.0_f64;
+    let mut second_previous = [0.0; 2];
     let mut position = transport.cursor.load(Relaxed) as f64;
     let main = bus == OutputBus::Main;
     Ok(device.build_output_stream(
@@ -283,9 +290,10 @@ where
                     return;
                 }
                 outputs = preview.render(data, channels, output_rate);
-            } else if let Some(session) =
-                session.as_ref().filter(|_| transport.playing.load(Relaxed))
-            {
+            } else {
+                let playing = session
+                    .as_deref()
+                    .filter(|_| transport.playing.load(Relaxed));
                 let mut mix = Mix::snapshot(&transport);
                 mix.route(transport.routes[bus as usize].load(Relaxed));
                 mix.split &= main;
@@ -293,44 +301,83 @@ where
                 let fixed = click_grid
                     .as_deref()
                     .filter(|_| !transport.follow_tempo.load(Relaxed));
-                let mut step = f64::from(session.rate) / output_rate;
+                let mut step = playing.map_or(0.0, |song| f64::from(song.rate) / output_rate);
                 let a = transport.loop_a.load(Relaxed) as f64;
-                let b = transport.loop_b.load(Relaxed).min(session.frames as u64) as f64;
+                let b = playing.map_or(0.0, |song| {
+                    transport.loop_b.load(Relaxed).min(song.frames as u64) as f64
+                });
                 let looping = transport.looping.load(Relaxed) && a < b;
-                if !main && !looping && request == NO_SEEK {
-                    // Give separate device clocks room for callback jitter, then correct slowly.
+                if let Some(song) = playing
+                    && !main
+                    && !looping
+                    && request == NO_SEEK
+                {
                     let primary = transport.cursor.load(Relaxed) as f64;
-                    let drift = (primary - position) / f64::from(session.rate);
+                    let drift = (primary - position) / f64::from(song.rate);
                     if drift.abs() > 0.025 {
                         step *= 1.0 + (drift * 0.08).clamp(-0.003, 0.003);
                     }
                 }
-                for output in data.chunks_exact_mut(channels) {
-                    if looping && position >= b {
-                        position = a + (position - b) % (b - a);
-                    }
-                    let signal = if position < session.frames as f64 {
-                        let frame = mix.frame_with_click(session, position, &mut peaks, fixed);
-                        position += step;
-                        frame
+                let stems_solo = transport.solo_mask.load(Relaxed)
+                    & if transport.expanded.load(Relaxed) {
+                        0x7f
                     } else {
-                        if main {
-                            transport.playing.store(false, Relaxed);
-                        }
-                        [0.0; 2]
-                    };
-                    for (peak, value) in outputs.iter_mut().zip(signal) {
-                        *peak = peak.max(value.abs());
+                        0x0f
                     }
-                    write_frame(output, signal, mix.split);
+                    != 0;
+                let input_ratio = f64::from(transport.live.main_rate.load(Relaxed)) / output_rate;
+                for chunk in data.chunks_mut(channels * BLOCK) {
+                    let drum = &mut live_block[..chunk.len() / channels];
+                    if main {
+                        transport.live.render(drum, rate, stems_solo);
+                    } else if input_ratio > 0.0 {
+                        for frame in drum.iter_mut() {
+                            second_phase += input_ratio;
+                            while second_phase >= 1.0 {
+                                second_previous = transport.live.second_frame().unwrap_or([0.0; 2]);
+                                second_phase -= 1.0;
+                            }
+                            *frame = second_previous;
+                        }
+                    } else {
+                        drum.fill([0.0; 2]);
+                        second_phase = 0.0;
+                        second_previous = [0.0; 2];
+                    }
+                    for (output, &drum_frame) in chunk.chunks_exact_mut(channels).zip(drum.iter()) {
+                        let mut signal = [0.0; 2];
+                        if let Some(song) = playing {
+                            if looping && position >= b {
+                                position = a + (position - b) % (b - a);
+                            }
+                            if position < song.frames as f64 {
+                                signal = mix.frame_with_click(song, position, &mut peaks, fixed);
+                                position += step;
+                            } else if main {
+                                transport.playing.store(false, Relaxed);
+                            }
+                        }
+                        if mix.split {
+                            signal[1] += (drum_frame[0] + drum_frame[1]) * 0.5;
+                        } else {
+                            for (channel, live) in signal.iter_mut().zip(drum_frame) {
+                                *channel += live;
+                            }
+                        }
+                        for (peak, value) in outputs.iter_mut().zip(signal) {
+                            *peak = peak.max(value.abs());
+                        }
+                        write_frame(output, signal, mix.split);
+                    }
                 }
-                if main && seek.load(Relaxed) == NO_SEEK {
+                if let Some(song) = playing
+                    && main
+                    && seek.load(Relaxed) == NO_SEEK
+                {
                     transport
                         .cursor
-                        .store((position as u64).min(session.frames as u64), Relaxed);
+                        .store((position as u64).min(song.frames as u64), Relaxed);
                 }
-            } else {
-                data.fill(T::EQUILIBRIUM);
             }
             if !main {
                 return;

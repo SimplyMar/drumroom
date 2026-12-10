@@ -2,6 +2,7 @@ use crate::{
     audio::{self, OutputBus, OutputDevice, PlaybackProgress, Transport},
     export,
     grid::{self, GridEdit},
+    instrument_ui::DrumPanel,
     library,
     pipeline::{self, Progress, Settings, Source},
     project::{self, SessionInfo},
@@ -51,6 +52,7 @@ struct Edit {
 
 pub struct Studio {
     state: Arc<Transport>,
+    drums: DrumPanel,
     stream: Option<cpal::Stream>,
     second_output: Option<(String, cpal::Stream)>,
     second_events: mpsc::Receiver<String>,
@@ -133,6 +135,7 @@ impl Studio {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         let mut app = Self {
+            drums: DrumPanel::new(state.live.clone()),
             state,
             stream: None,
             second_output: None,
@@ -195,7 +198,7 @@ impl Studio {
         self.state.stop_sound_check();
         let (tx, events) = mpsc::channel();
         let ctx = ctx.clone();
-        let (stream, channels) =
+        let (stream, channels, rate) =
             output.open(self.state.clone(), OutputBus::Main, move |error| {
                 let _ = tx.send(error.to_string());
                 ctx.request_repaint();
@@ -205,6 +208,11 @@ impl Studio {
             self.state.playing.store(playing, Relaxed);
             return Err(error.into());
         }
+        if let Err(error) = self.drums.set_rate(rate) {
+            self.state.playing.store(playing, Relaxed);
+            return Err(error);
+        }
+        self.state.live.main_rate.store(rate, Relaxed);
         // Join the old callback before restoring the playhead on the new stream.
         drop(self.stream.replace(stream));
         self.state.seek_to(self.state.cursor.load(Relaxed));
@@ -213,7 +221,7 @@ impl Studio {
             .as_ref()
             .is_some_and(|(name, _)| *name == output.name)
         {
-            self.second_output = None;
+            self.disconnect_second_output();
         }
         self.device = output.name;
         self.channels = channels;
@@ -230,16 +238,24 @@ impl Studio {
     ) -> anyhow::Result<()> {
         let (tx, events) = mpsc::channel();
         let ctx = ctx.clone();
-        let (stream, _) = output.open(self.state.clone(), OutputBus::Second, move |error| {
+        let (stream, _, _) = output.open(self.state.clone(), OutputBus::Second, move |error| {
             let _ = tx.send(error.to_string());
             ctx.request_repaint();
         })?;
         stream.play()?;
         self.second_output = Some((output.name, stream));
+        self.state.live.clear_second();
+        self.state.live.second_active.store(true, Relaxed);
         self.second_events = events;
         self.state.set_split(false);
         self.notice.clear();
         Ok(())
+    }
+
+    fn disconnect_second_output(&mut self) {
+        self.state.live.second_active.store(false, Relaxed);
+        self.second_output = None;
+        self.state.live.clear_second();
     }
 
     fn scan_outputs(&mut self, ctx: &egui::Context) {
@@ -304,7 +320,7 @@ impl Studio {
                 ui.close_menu();
             }
             if disconnect {
-                self.second_output = None;
+                self.disconnect_second_output();
             }
             if let Some(device) = selected {
                 if let Err(error) = self.switch_second_output(ui.ctx(), device) {
@@ -784,13 +800,14 @@ impl Studio {
             self.error = result.err().map(|error| format!("{error:#}"));
         }
         if let Ok(error) = self.second_events.try_recv() {
-            self.second_output = None;
+            self.disconnect_second_output();
             self.notice = format!("Second output disconnected: {error}");
         }
         if let Ok(error) = self.audio_events.try_recv() {
             self.state.stop_sound_check();
             self.state.playing.store(false, Relaxed);
             self.stream = None;
+            self.state.live.main_rate.store(0, Relaxed);
             self.device = "No output connected".into();
             self.channels = 0;
             self.audio_error = Some(error);
@@ -985,6 +1002,7 @@ impl Studio {
                 self.activity_menu(ui, "Activity");
                 self.settings_menu(ui);
                 self.output_menu(ui);
+                self.drums.menu(ui);
                 self.session_menu(ui, session);
                 if ui.toggle_value(&mut self.show_setlist, "Setlist").changed() && self.show_setlist
                 {
@@ -2050,6 +2068,7 @@ impl Studio {
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
+        self.drums.tick(ctx);
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.state.stop_sound_check();
         }
@@ -2121,6 +2140,7 @@ impl eframe::App for Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.pause_for_load();
+        self.drums.close();
     }
 }
 
