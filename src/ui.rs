@@ -466,11 +466,9 @@ impl Studio {
                 let songs = pipeline::root().join("songs");
                 std::fs::create_dir_all(&songs)?;
                 let folder = tempfile::Builder::new().prefix("song-").tempdir_in(songs)?;
-                let info = project::save(
-                    &folder.path().join("session.iem"),
-                    &session,
-                    Transport::new().progress(),
-                )?;
+                let mut progress = Transport::new().progress();
+                progress.loop_b = session.frames as u64;
+                let info = project::save(&folder.path().join("session.iem"), &session, progress)?;
                 let _ = folder.keep();
                 Ok(info)
             })())
@@ -1657,7 +1655,7 @@ impl Studio {
     }
 
     fn strip(&mut self, ui: &mut Ui, i: usize, width: f32) {
-        let (r, _) = ui.allocate_exact_size(vec2(width, 100.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(width, 114.0), Sense::hover());
         let tint = color(i);
         ui.painter().rect_filled(
             r,
