@@ -11,7 +11,10 @@ mod pipeline;
 mod project;
 mod session;
 mod sound_check;
+mod tempo;
 mod ui;
+#[cfg(windows)]
+mod wasapi_output;
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -59,6 +62,7 @@ fn main() -> Result<()> {
         None
     };
     let demo = arguments.first().is_some_and(|arg| arg == "--demo");
+    let low_latency = arguments.iter().any(|arg| arg == "--low-latency");
     eframe::run_native(
         "Drumroom",
         eframe::NativeOptions {
@@ -68,7 +72,7 @@ fn main() -> Result<()> {
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         },
-        Box::new(move |context| Ok(Box::new(ui::Studio::new(context, open, demo)))),
+        Box::new(move |context| Ok(Box::new(ui::Studio::new(context, open, demo, low_latency)))),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }

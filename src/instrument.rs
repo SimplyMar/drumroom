@@ -137,6 +137,10 @@ impl LiveDrums {
         while self.second.pop().is_some() {}
     }
 
+    pub fn second_frames_available(&self) -> usize {
+        self.second.len()
+    }
+
     pub fn second_frame(&self) -> Option<Frame> {
         if self.route[1].load(Relaxed) {
             self.second.pop()

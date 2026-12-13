@@ -8,6 +8,7 @@ use crate::{
     project::{self, SessionInfo},
     session::{self, Audio, COLORS, Marker, NAMES, Session},
     sound_check::Test,
+    tempo,
 };
 use cpal::traits::StreamTrait;
 use eframe::egui::{
@@ -31,6 +32,30 @@ const MUTED: Color32 = Color32::from_rgb(170, 188, 190);
 const ACCENT: Color32 = Color32::from_rgb(132, 227, 192);
 const RED: Color32 = Color32::from_rgb(255, 154, 135);
 const HEAD: f32 = 184.0;
+const READOUT: f32 = 13.0;
+const GAP: f32 = 8.0;
+
+// Keep the visible compact controls and expose their full context to Windows.
+trait ControlName {
+    fn named(self, label: impl Into<String>) -> Self;
+    fn choice(self, label: &str, value: &str) -> Self;
+}
+
+impl ControlName for egui::Response {
+    fn named(self, label: impl Into<String>) -> Self {
+        self.ctx
+            .accesskit_node_builder(self.id, |node| node.set_label(label.into()));
+        self
+    }
+
+    fn choice(self, label: &str, value: &str) -> Self {
+        self.ctx.accesskit_node_builder(self.id, |node| {
+            node.set_label(format!("{label}, {value}"));
+            node.set_value(value);
+        });
+        self
+    }
+}
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(4);
 
 enum Event {
@@ -43,6 +68,7 @@ enum Event {
     Grid(anyhow::Result<Arc<Session>>),
     Cues(anyhow::Result<(Vec<Marker>, Audio)>),
     Export(anyhow::Result<PathBuf>),
+    Tempo(anyhow::Result<tempo::PracticeAudio>),
 }
 
 struct Edit {
@@ -50,11 +76,23 @@ struct Edit {
     marker: Marker,
 }
 
+enum PlaybackStream {
+    Shared {
+        _stream: cpal::Stream,
+    },
+    #[cfg(windows)]
+    Exclusive {
+        _stream: crate::wasapi_output::ExclusiveOutput,
+        frames: u32,
+    },
+}
+
 pub struct Studio {
     state: Arc<Transport>,
     drums: DrumPanel,
-    stream: Option<cpal::Stream>,
-    second_output: Option<(String, cpal::Stream)>,
+    stream: Option<PlaybackStream>,
+    low_latency: bool,
+    second_output: Option<(String, PlaybackStream)>,
     second_events: mpsc::Receiver<String>,
     device: String,
     channels: u16,
@@ -75,6 +113,8 @@ pub struct Studio {
     grid_edit: Option<GridEdit>,
     grid_selected: Option<usize>,
     url: String,
+    link_error: Option<&'static str>,
+    focus_home: bool,
     source: Option<Source>,
     busy: bool,
     progress: Option<Progress>,
@@ -88,10 +128,16 @@ pub struct Studio {
     drag: Option<(usize, f64)>,
     zoom: f64,
     offset: f64,
+    last_view_time: f64,
 }
 
 impl Studio {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<Source>, demo: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open: Option<Source>,
+        demo: bool,
+        low_latency: bool,
+    ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(INK);
         visuals.panel_fill = CHASSIS;
@@ -102,6 +148,9 @@ impl Studio {
         visuals.widgets.inactive.weak_bg_fill = DECK;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
         visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 62, 67);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, ACCENT);
+        visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, ACCENT);
+        visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT);
         let mut fonts = egui::FontDefinitions::default();
         if let Some(root) = std::env::var_os("SystemRoot")
             && let Ok(font) = std::fs::read(PathBuf::from(root).join("Fonts/segoeui.ttf"))
@@ -138,6 +187,7 @@ impl Studio {
             drums: DrumPanel::new(state.live.clone()),
             state,
             stream: None,
+            low_latency,
             second_output: None,
             second_events: mpsc::channel().1,
             device: "No output connected".into(),
@@ -162,6 +212,8 @@ impl Studio {
             grid_edit: None,
             grid_selected: None,
             url: String::new(),
+            link_error: None,
+            focus_home: open.is_none() && !demo,
             source: None,
             busy: false,
             progress: None,
@@ -175,6 +227,7 @@ impl Studio {
             drag: None,
             zoom: 1.0,
             offset: 0.0,
+            last_view_time: 0.0,
         };
         let preferred: Option<String> = std::fs::read(pipeline::root().join("output-device.json"))
             .ok()
@@ -196,18 +249,56 @@ impl Studio {
 
     fn switch_output(&mut self, ctx: &egui::Context, output: OutputDevice) -> anyhow::Result<()> {
         self.state.stop_sound_check();
+        if self.low_latency && self.stream.is_some() && self.device == output.name {
+            return Ok(());
+        }
         let (tx, events) = mpsc::channel();
         let ctx = ctx.clone();
-        let (stream, channels, rate) =
-            output.open(self.state.clone(), OutputBus::Main, move |error| {
-                let _ = tx.send(error.to_string());
-                ctx.request_repaint();
-            })?;
+        let report_error = move |error: String| {
+            let _ = tx.send(error);
+            ctx.request_repaint();
+        };
         let playing = self.state.playing.swap(false, Relaxed);
-        if let Err(error) = stream.play() {
-            self.state.playing.store(playing, Relaxed);
-            return Err(error.into());
-        }
+        let opened = (|| -> anyhow::Result<(PlaybackStream, u16, u32)> {
+            #[cfg(windows)]
+            if self.low_latency {
+                match crate::wasapi_output::ExclusiveOutput::open(
+                    output.name.clone(),
+                    self.state.clone(),
+                    OutputBus::Main,
+                    report_error.clone(),
+                ) {
+                    Ok((stream, frames)) => {
+                        self.notice = format!("WASAPI exclusive ({frames} frames)");
+                        return Ok((
+                            PlaybackStream::Exclusive {
+                                _stream: stream,
+                                frames,
+                            },
+                            2,
+                            48_000,
+                        ));
+                    }
+                    Err(error) => {
+                        self.notice =
+                            format!("Exclusive audio unavailable: {error}. Using shared audio.")
+                    }
+                }
+            }
+            let (stream, channels, rate) =
+                output.open(self.state.clone(), OutputBus::Main, move |error| {
+                    report_error(error.to_string())
+                })?;
+            stream.play()?;
+            Ok((PlaybackStream::Shared { _stream: stream }, channels, rate))
+        })();
+        let (stream, channels, rate) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.state.playing.store(playing, Relaxed);
+                return Err(error);
+            }
+        };
         if let Err(error) = self.drums.set_rate(rate) {
             self.state.playing.store(playing, Relaxed);
             return Err(error);
@@ -238,23 +329,54 @@ impl Studio {
     ) -> anyhow::Result<()> {
         let (tx, events) = mpsc::channel();
         let ctx = ctx.clone();
-        let (stream, _, _) = output.open(self.state.clone(), OutputBus::Second, move |error| {
-            let _ = tx.send(error.to_string());
+        let report_error = move |error: String| {
+            let _ = tx.send(error);
             ctx.request_repaint();
-        })?;
-        stream.play()?;
+        };
+        let (stream, notice) = (|| -> anyhow::Result<_> {
+            let mut notice = String::new();
+            #[cfg(windows)]
+            if self.low_latency {
+                match crate::wasapi_output::ExclusiveOutput::open(
+                    output.name.clone(),
+                    self.state.clone(),
+                    OutputBus::Second,
+                    report_error.clone(),
+                ) {
+                    Ok((stream, frames)) => {
+                        return Ok((
+                            PlaybackStream::Exclusive {
+                                _stream: stream,
+                                frames,
+                            },
+                            notice,
+                        ));
+                    }
+                    Err(error) => {
+                        notice = format!("Second output is using shared audio: {error}");
+                    }
+                }
+            }
+            let (stream, _, _) =
+                output.open(self.state.clone(), OutputBus::Second, move |error| {
+                    report_error(error.to_string())
+                })?;
+            stream.play()?;
+            Ok((PlaybackStream::Shared { _stream: stream }, notice))
+        })()?;
         self.second_output = Some((output.name, stream));
         self.state.live.clear_second();
         self.state.live.second_active.store(true, Relaxed);
         self.second_events = events;
         self.state.set_split(false);
-        self.notice.clear();
+        self.notice = notice;
         Ok(())
     }
 
     fn disconnect_second_output(&mut self) {
         self.state.live.second_active.store(false, Relaxed);
         self.second_output = None;
+        self.state.second_peak.store(0, Relaxed);
         self.state.live.clear_second();
     }
 
@@ -273,6 +395,13 @@ impl Studio {
     fn output_menu(&mut self, ui: &mut Ui) {
         let menu = ui.menu_button("Output", |ui| {
             ui.label(format!("Main: {}", self.device));
+            #[cfg(windows)]
+            if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
+                ui.label(format!(
+                    "WASAPI exclusive: {frames} frames ({:.1} ms)",
+                    f64::from(*frames) / 48.0
+                ));
+            }
             let mut selected = None;
             let mut disconnect = false;
             ui.horizontal(|ui| {
@@ -296,6 +425,31 @@ impl Studio {
                         }
                     });
             });
+            #[cfg(windows)]
+            if let Some((_, PlaybackStream::Exclusive { frames, .. })) = self.second_output.as_ref()
+            {
+                ui.label(format!(
+                    "WASAPI exclusive: {frames} frames ({:.1} ms)",
+                    f64::from(*frames) / 48.0
+                ));
+            }
+            if self.second_output.is_some() {
+                let mut gain_db = audio::db(f32::from_bits(self.state.second_gain.load(Relaxed)));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut gain_db, -24.0..=12.0)
+                            .text("Second output level")
+                            .suffix(" dB"),
+                    )
+                    .changed()
+                {
+                    self.state
+                        .second_gain
+                        .store(10.0_f32.powf(gain_db / 20.0).to_bits(), Relaxed);
+                }
+                let peak = f32::from_bits(self.state.second_peak.load(Relaxed));
+                ui.label(format!("Second output peak: {:.1} dBFS", audio::db(peak)));
+            }
             let realtek_pair = match self.device.as_str() {
                 "Headphones (Realtek(R) Audio)" => Some("Speakers (Realtek(R) Audio)"),
                 "Speakers (Realtek(R) Audio)" => Some("Headphones (Realtek(R) Audio)"),
@@ -786,9 +940,13 @@ impl Studio {
                         updated.markers = markers;
                         updated.waves[3] = session::wave(&audio);
                         updated.tracks[3] = audio;
-                        self.state.session.store(Some(Arc::new(updated)));
+                        self.state.update_session(Arc::new(updated));
                     }
                     self.notice = "Markers and cues updated".into();
+                }),
+                Event::Tempo(result) => result.map(|audio| {
+                    self.notice = format!("Practice speed: {}%", audio.percent);
+                    self.state.practice_audio.store(Some(Arc::new(audio)));
                 }),
                 Event::Export(result) => result.map(|path| {
                     self.notice = "Reaper export ready".into();
@@ -984,7 +1142,7 @@ impl Studio {
     }
 
     fn header(&mut self, ui: &mut Ui, session: Option<&Arc<Session>>) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
             ui.painter().rect_filled(r, 4, ACCENT);
             for (i, height) in [6.0, 16.0, 11.0, 5.0].into_iter().enumerate() {
@@ -998,51 +1156,54 @@ impl Studio {
                 );
             }
             ui.label(RichText::new("Drumroom").size(22.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.activity_menu(ui, "Activity");
-                self.settings_menu(ui);
-                self.output_menu(ui);
-                self.drums.menu(ui);
-                self.session_menu(ui, session);
-                if ui.toggle_value(&mut self.show_setlist, "Setlist").changed() && self.show_setlist
+            // Paint in reading order so Tab follows the menu from left to right.
+            let has_next = !self.library.data.setlist.is_empty();
+            let menu_width = if has_next { 696.0 } else { 600.0 };
+            ui.add_space((ui.available_size_before_wrap().x - menu_width).max(0.0));
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            if !self.library.data.setlist.is_empty() {
+                let next = self.library.data.next(self.project.as_ref());
+                let button = ui
+                    .add_enabled(!self.busy && next.is_some(), Button::new("Next song"))
+                    .on_hover_text(next.map_or("End of setlist", |item| &item.title));
+                if button.clicked()
+                    && let Some(item) = next
                 {
-                    self.show_songs = false;
+                    self.open_path(ui.ctx(), item.path.clone());
                 }
-                if ui.toggle_value(&mut self.show_songs, "Songs").changed() && self.show_songs {
-                    self.show_setlist = false;
-                }
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    ui.menu_button("Add song", |ui| {
-                        ui.set_min_width(410.0);
-                        self.import_form(ui);
-                    });
+            }
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.menu_button("Add song", |ui| {
+                    ui.set_min_width(410.0);
+                    self.import_form(ui);
                 });
-                if !self.library.data.setlist.is_empty() {
-                    let next = self.library.data.next(self.project.as_ref());
-                    let button = ui
-                        .add_enabled(!self.busy && next.is_some(), Button::new("Next song"))
-                        .on_hover_text(next.map_or("End of setlist", |item| &item.title));
-                    if button.clicked()
-                        && let Some(item) = next
-                    {
-                        self.open_path(ui.ctx(), item.path.clone());
-                    }
-                }
             });
+            if ui.toggle_value(&mut self.show_songs, "Songs").changed() && self.show_songs {
+                self.show_setlist = false;
+            }
+            if ui.toggle_value(&mut self.show_setlist, "Setlist").changed() && self.show_setlist {
+                self.show_songs = false;
+            }
+            self.session_menu(ui, session);
+            self.drums.menu(ui);
+            self.output_menu(ui);
+            self.settings_menu(ui);
+            self.activity_menu(ui, "Activity");
         });
     }
 
-    fn transport(&self, ui: &mut Ui, s: &Session) {
-        let state = &self.state;
+    fn transport(&mut self, ui: &mut Ui, s: &Arc<Session>) {
+        let state = self.state.clone();
         let cursor = state.cursor.load(Relaxed);
         let time = self.time(s);
         deck().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let width = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
                 let playing = state.playing.load(Relaxed);
                 if ui
                     .add_enabled(
                         self.stream.is_some() && self.audio_error.is_none(),
-                        action(if playing { "Pause" } else { "Play" }),
+                        action(if playing { "Pause" } else { "Play" }).min_size(vec2(70.0, 36.0)),
                     )
                     .clicked()
                 {
@@ -1084,48 +1245,114 @@ impl Studio {
                         state.looping.store(false, Relaxed);
                     }
                 }
-                ui.separator();
+                if width < 630.0 {
+                    ui.end_row();
+                } else {
+                    ui.separator();
+                }
                 ui.label(
                     RichText::new(clock(time))
                         .font(FontId::monospace(27.0))
                         .color(ACCENT),
                 );
-                ui.vertical(|ui| {
-                    ui.label(mono(
-                        s.beat_at(time)
-                            .map_or("—.—".into(), |b| format!("{:02}.{}", b.bar, b.count)),
-                        INK,
-                    ));
+                let percent = state
+                    .practice_audio
+                    .load()
+                    .as_ref()
+                    .map_or(100, |audio| audio.percent);
+                let speed = f64::from(percent) / 100.0;
+                ui.allocate_ui_with_layout(vec2(136.0, 46.0), Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(s.beat_at(time).map_or("Before first beat".into(), |b| {
+                            format!("Bar {} · Beat {}", b.bar, b.count)
+                        }))
+                        .font(FontId::monospace(14.0))
+                        .color(INK),
+                    );
                     let follow = state.follow_tempo.load(Relaxed);
                     let fixed_bpm = state.fixed_click.load().as_ref().map(|click| click.bpm);
                     let bpm = fixed_bpm
                         .filter(|_| !follow)
                         .unwrap_or_else(|| s.bpm_at(time));
-                    ui.label(mono(format!("{bpm:.1} BPM"), MUTED));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("Current BPM").size(READOUT).color(MUTED));
+                        ui.label(
+                            RichText::new(format!("{:.1}", bpm * speed))
+                                .font(FontId::monospace(18.0))
+                                .color(INK)
+                                .strong(),
+                        );
+                    })
+                    .response
+                    .on_hover_text("Click tempo at the playhead, including playback speed");
                 });
+                if width < 1030.0 {
+                    ui.end_row();
+                }
                 let mut follow = state.follow_tempo.load(Relaxed);
+                let mode = if follow { "Follow song" } else { "Fixed BPM" };
                 egui::ComboBox::from_id_salt("click-tempo")
-                    .selected_text(if follow { "Follow song" } else { "Fixed BPM" })
+                    .selected_text(mode)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut follow, false, "Fixed BPM");
                         ui.selectable_value(&mut follow, true, "Follow song");
-                    });
+                    })
+                    .response
+                    .choice("Click mode", mode);
                 state.follow_tempo.store(follow, Relaxed);
+                let mut next = percent;
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    egui::ComboBox::from_id_salt("practice-speed")
+                        .selected_text(format!("{percent}% speed"))
+                        .width(88.0)
+                        .show_ui(ui, |ui| {
+                            for preset in [100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50] {
+                                let label = if preset == 100 {
+                                    "100% Original".into()
+                                } else {
+                                    format!("{preset}%")
+                                };
+                                ui.selectable_value(&mut next, preset, label);
+                            }
+                        })
+                        .response
+                        .choice("Playback speed", &format!("{percent}%"))
+                        .on_hover_text("Slow playback and click while keeping the song's pitch.");
+                });
+                if next != percent {
+                    if next == 100 {
+                        state.practice_audio.store(None);
+                        self.notice = "Original speed".into();
+                    } else {
+                        let source = s.clone();
+                        self.task(ui.ctx(), move |report| {
+                            Event::Tempo(tempo::render(source, next, report))
+                        });
+                    }
+                }
+                if width < 494.0 {
+                    ui.end_row();
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut split = state.split.load(Relaxed);
+                    let routing = if split {
+                        "Live Split IEM"
+                    } else {
+                        "Stereo Practice"
+                    };
                     egui::ComboBox::from_id_salt("routing")
-                        .selected_text(if split {
-                            "Live Split IEM"
-                        } else {
-                            "Stereo Practice"
-                        })
+                        .selected_text(routing)
                         .width(132.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut split, false, "Stereo Practice");
                             ui.add_enabled_ui(self.channels >= 2, |ui| {
                                 ui.selectable_value(&mut split, true, "Live Split IEM");
                             });
-                        });
+                        })
+                        .response
+                        .choice("Output routing", routing);
                     state.set_split(split);
                     ui.vertical(|ui| {
                         for (index, channel) in ["L", "R"].into_iter().enumerate() {
@@ -1279,11 +1506,32 @@ impl Studio {
     fn arrangement(&mut self, ui: &mut Ui, s: &Arc<Session>) {
         let duration = s.duration();
         let marker_popup = ui.make_persistent_id("marker-editor");
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(&s.title).size(17.0).strong()).truncate());
+        let narrow = ui.available_width() < 650.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(
+                    if narrow {
+                        ui.available_width()
+                    } else {
+                        ui.available_width() - 420.0
+                    },
+                    28.0,
+                ),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&s.title).size(17.0).strong()).truncate(),
+                    )
+                    .on_hover_text(&s.title);
+                },
+            );
+            if narrow {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("+")
+                    .named("Zoom in around playhead")
                     .on_hover_text("Zoom in around playhead")
                     .clicked()
                 {
@@ -1292,6 +1540,7 @@ impl Studio {
                 }
                 if ui
                     .button("−")
+                    .named("Zoom out around playhead")
                     .on_hover_text("Zoom out around playhead")
                     .clicked()
                 {
@@ -1351,6 +1600,16 @@ impl Studio {
         });
         let span = duration / self.zoom;
         self.offset = self.offset.clamp(0.0, duration - span);
+        let playhead = self.time(s);
+        // Keep manual panning available while paused and avoid moving drag targets.
+        if self.zoom > 1.0
+            && (self.state.playing.load(Relaxed) || self.last_view_time != playhead)
+            && self.drag.is_none()
+            && !ui.input(|input| input.pointer.primary_down())
+        {
+            self.offset = timeline_page(self.offset, span, duration, playhead);
+        }
+        self.last_view_time = playhead;
         if self.zoom > 1.0 {
             ui.add(
                 egui::Slider::new(&mut self.offset, 0.0..=duration - span)
@@ -1365,11 +1624,12 @@ impl Studio {
         let end = start + span;
         let expanded = self.state.expanded.load(Relaxed);
         let tracks = visible_tracks(expanded);
-        let row_height = ((ui.available_height() - 48.0) / tracks.len() as f32).max(30.0);
+        const RULER: f32 = 64.0;
+        let row_height = ((ui.available_height() - RULER) / tracks.len() as f32).max(30.0);
         let (all, _) = ui.allocate_exact_size(
             vec2(
                 ui.available_width(),
-                48.0 + row_height * tracks.len() as f32,
+                RULER + row_height * tracks.len() as f32,
             ),
             Sense::hover(),
         );
@@ -1380,6 +1640,17 @@ impl Studio {
         let x = |time: f64| timeline.left() + ((time - start) / span) as f32 * timeline.width();
         let body = Rect::from_min_max(timeline.min + vec2(0.0, 26.0), timeline.max);
         let seek = ui.interact(body, Id::new("seek"), Sense::click_and_drag());
+        seek.widget_info(|| egui::WidgetInfo::slider(true, self.time(s), "Playhead in seconds"));
+        if seek.has_focus() {
+            ui.input(|input| {
+                if input.key_pressed(Key::ArrowLeft) {
+                    self.seek(s, self.time(s) - 2.0);
+                }
+                if input.key_pressed(Key::ArrowRight) {
+                    self.seek(s, self.time(s) + 2.0);
+                }
+            });
+        }
         if (seek.clicked() || seek.dragged())
             && let Some(point) = seek.interact_pointer_pos()
         {
@@ -1399,7 +1670,7 @@ impl Studio {
                 Color32::from_rgba_unmultiplied(245, 194, 114, 27),
             );
         }
-        for (y, label) in [(13.0, "ARRANGEMENT"), (35.0, "Bars / time")] {
+        for (y, label) in [(13.0, "ARRANGEMENT"), (35.0, "Bar"), (53.0, "Time")] {
             ui.painter().text(
                 all.min + vec2(12.0, y),
                 Align2::LEFT_CENTER,
@@ -1408,7 +1679,8 @@ impl Studio {
                 MUTED,
             );
         }
-        let mut last = timeline.left() - 75.0;
+        let mut next_bar = timeline.left();
+        let mut next_grid = timeline.left();
         let reference = grid::reference(s);
         let preview = self
             .grid_edit
@@ -1424,26 +1696,46 @@ impl Studio {
             (b.count == 1 || self.grid_edit.is_some()) && b.time >= start && b.time <= end
         }) {
             let at = x(beat.time);
-            plot.line_segment(
-                [pos2(at, all.top() + 26.0), pos2(at, all.bottom())],
-                Stroke::new(
-                    1.0_f32,
-                    if beat.count == 1 {
-                        GRID
-                    } else {
-                        Color32::from_rgb(32, 33, 36)
-                    },
-                ),
-            );
-            if beat.count == 1 && at - last >= 72.0 {
-                plot.text(
-                    pos2(at + 4.0, all.top() + 35.0),
-                    Align2::LEFT_CENTER,
-                    format!("{:02}  {}", beat.bar, &clock(beat.time)[..5]),
-                    FontId::monospace(11.0),
-                    MUTED,
+            if at >= next_grid || self.grid_edit.is_some() {
+                next_grid = at + 22.0;
+                plot.line_segment(
+                    [pos2(at, all.top() + RULER), pos2(at, all.bottom())],
+                    Stroke::new(
+                        1.0_f32,
+                        if beat.count == 1 {
+                            GRID
+                        } else {
+                            Color32::from_rgb(32, 33, 36)
+                        },
+                    ),
                 );
-                last = at;
+            }
+            if beat.count == 1 && at >= next_bar {
+                let label = plot.layout_no_wrap(
+                    format!("{:02}", beat.bar),
+                    FontId::monospace(READOUT),
+                    INK,
+                );
+                let origin = pos2(at + 4.0, all.top() + 35.0);
+                let right = origin.x + label.size().x;
+                if right <= timeline.right() {
+                    plot.galley(origin - vec2(0.0, label.size().y / 2.0), label, INK);
+                    let seconds = beat.time.floor() as u64;
+                    let stamp = plot.layout_no_wrap(
+                        format!("{}:{:02}", seconds / 60, seconds % 60),
+                        FontId::monospace(12.0),
+                        MUTED,
+                    );
+                    let end = origin.x + stamp.size().x;
+                    if end <= timeline.right() {
+                        plot.galley(
+                            pos2(origin.x, all.top() + 53.0 - stamp.size().y / 2.0),
+                            stamp,
+                            MUTED,
+                        );
+                    }
+                    next_bar = right.max(end) + 28.0;
+                }
             }
         }
         if let Some(edit) = &self.grid_edit {
@@ -1471,30 +1763,43 @@ impl Studio {
                 } else {
                     color(0)
                 };
-                let label = at >= last_label;
-                let width = if label {
-                    (marker.label.chars().count() as f32 * 6.6 + 15.0).min(104.0)
-                } else {
-                    7.0
-                };
+                let text =
+                    plot.layout_no_wrap(marker.label.clone(), FontId::proportional(12.0), tint);
+                let full = text.size().x + 12.0;
+                let label = at >= last_label && full <= 130.0 && at + full <= timeline.right();
+                let width = if label { full } else { 7.0 };
                 let flag = Rect::from_min_size(pos2(at, all.top() + 3.0), vec2(width, 20.0))
                     .intersect(timeline);
                 let response = ui.interact(flag, Id::new(("marker", i)), Sense::click_and_drag());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Select marker {}, {}", marker.label, clock(time)),
+                    )
+                });
                 plot.line_segment(
-                    [pos2(at, all.top() + 3.0), pos2(at, all.bottom())],
+                    [pos2(at, all.top() + RULER), pos2(at, all.bottom())],
                     Stroke::new(1.0_f32, tint.gamma_multiply(0.52)),
                 );
+                let tab = if at < last_label {
+                    Rect::from_min_size(flag.min, vec2(flag.width(), 3.0))
+                } else {
+                    flag
+                };
                 plot.rect_filled(
-                    flag,
+                    tab,
                     3,
                     tint.gamma_multiply(if response.hovered() { 0.37 } else { 0.24 }),
                 );
+
+                if response.has_focus() {
+                    plot.rect_stroke(flag, 3, Stroke::new(2.0_f32, INK), StrokeKind::Inside);
+                }
                 if label {
-                    plot.with_clip_rect(flag.shrink(2.0)).text(
-                        flag.left_center() + vec2(6.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        &marker.label,
-                        FontId::proportional(12.0),
+                    plot.galley(
+                        flag.left_center() + vec2(6.0, -text.size().y / 2.0),
+                        text,
                         tint,
                     );
                     last_label = flag.right() + 3.0;
@@ -1543,17 +1848,30 @@ impl Studio {
 
         let painter = ui.painter().clone();
         for (row, &track) in tracks.iter().enumerate() {
-            let y = all.top() + 48.0 + row_height * row as f32;
+            let y = all.top() + RULER + row_height * row as f32;
             let middle = y + row_height / 2.0;
             let head = Rect::from_min_size(pos2(all.left(), y), vec2(HEAD, row_height));
-            if ui
-                .interact(head, Id::new(("lane", track)), Sense::click())
-                .clicked()
-            {
+            let lane = ui.interact(head, Id::new(("lane", track)), Sense::click());
+            lane.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Select {} track", NAMES[track]),
+                )
+            });
+            if lane.clicked() {
                 self.track = track;
             }
             if self.track == track {
                 painter.rect_filled(head, 0, Color32::from_rgb(49, 47, 42));
+                painter.rect_filled(
+                    Rect::from_min_size(head.min, vec2(3.0, head.height())),
+                    0,
+                    color(track),
+                );
+            }
+            if lane.has_focus() {
+                painter.rect_stroke(head, 0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
             }
             painter.line_segment(
                 [pos2(all.left(), y), pos2(all.right(), y)],
@@ -1581,6 +1899,11 @@ impl Studio {
                         Rect::from_center_size(pos2(head.right() - 20.0, middle), vec2(26.0, 24.0)),
                         Button::new(if expanded { "−" } else { "+" }),
                     )
+                    .named(if expanded {
+                        "Collapse music stems"
+                    } else {
+                        "Expand music stems"
+                    })
                     .on_hover_text("Expand or collapse music stems")
                     .clicked()
             {
@@ -1620,11 +1943,14 @@ impl Studio {
                 );
             }
         }
-        let cursor = x(self.time(s));
+        let cursor = x(playhead);
         plot.line_segment(
             [pos2(cursor, all.top()), pos2(cursor, all.bottom())],
             Stroke::new(1.3_f32, ACCENT),
         );
+        if seek.has_focus() {
+            plot.rect_stroke(body, 0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+        }
         painter.rect_stroke(all, 4, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
     }
 
@@ -1661,41 +1987,35 @@ impl Studio {
                     ));
                 });
             });
-            let width = ((ui.available_width() - (tracks.len() - 1) as f32 * 8.0)
-                / tracks.len() as f32)
-                .floor();
-            ui.horizontal(|ui| {
-                for &i in tracks {
-                    self.strip(ui, i, width);
-                }
-            });
+            let columns = ((ui.available_width() + GAP) / 202.0)
+                .floor()
+                .clamp(1.0, tracks.len() as f32) as usize;
+            let columns = tracks.len().div_ceil(tracks.len().div_ceil(columns));
+            let width = ((ui.available_width() + GAP) / columns as f32).floor() - GAP;
+            for row in tracks.chunks(columns) {
+                ui.horizontal(|ui| {
+                    for &i in row {
+                        self.strip(ui, i, width);
+                    }
+                });
+            }
         });
     }
 
     fn strip(&mut self, ui: &mut Ui, i: usize, width: f32) {
-        let (r, _) = ui.allocate_exact_size(vec2(width, 114.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(width, 126.0), Sense::hover());
         let tint = color(i);
-        ui.painter().rect_filled(
-            r,
-            4,
-            if self.track == i {
-                Color32::from_rgb(33, 54, 57)
-            } else {
-                PLOT
-            },
-        );
-        ui.painter().rect_stroke(
-            r,
-            4,
+        if self.track == i {
+            ui.painter()
+                .rect_filled(r, 2, Color32::from_rgb(33, 54, 57));
+        }
+        ui.painter().vline(
+            r.left(),
+            r.y_range(),
             Stroke::new(
-                1.0_f32,
-                if self.track == i {
-                    tint.gamma_multiply(0.62)
-                } else {
-                    BORDER
-                },
+                if self.track == i { 3.0_f32 } else { 1.0 },
+                if self.track == i { tint } else { BORDER },
             ),
-            StrokeKind::Inside,
         );
         let mut cell = ui.new_child(
             egui::UiBuilder::new()
@@ -1705,10 +2025,8 @@ impl Studio {
         );
         cell.spacing_mut().item_spacing = vec2(4.0, 4.0);
         cell.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.5, tint);
             let name = RichText::new(NAMES[i]).size(14.0).strong();
-            if ui.add(Button::new(name).frame(false)).clicked() {
+            if ui.selectable_label(self.track == i, name).clicked() {
                 self.track = i;
             }
         });
@@ -1717,8 +2035,14 @@ impl Studio {
         cell.horizontal(|ui| {
             let control_width = (ui.available_width() - 61.0).max(30.0);
             ui.spacing_mut().slider_width = control_width;
+            ui.visuals_mut().selection.bg_fill = tint;
             if ui
-                .add(egui::Slider::new(&mut db, -60.0..=6.0).show_value(false))
+                .add(
+                    egui::Slider::new(&mut db, -60.0..=6.0)
+                        .trailing_fill(true)
+                        .show_value(false),
+                )
+                .named(format!("{} volume, {db:.1} dB", NAMES[i]))
                 .on_hover_text(format!("{} volume", NAMES[i]))
                 .changed()
             {
@@ -1746,12 +2070,20 @@ impl Studio {
                 ("M", "Mute", &self.state.mute_mask),
                 ("S", "Solo", &self.state.solo_mask),
             ] {
+                let enabled = mask.load(Relaxed) & (1 << i) != 0;
+                let label = format!("{hint} {}", NAMES[i]);
                 if ui
                     .add_sized(
-                        vec2(24.0, 21.0),
-                        Button::new(key).selected(mask.load(Relaxed) & (1 << i) != 0),
+                        vec2(42.0, 27.0),
+                        Button::new(if enabled {
+                            format!("✓ {key}")
+                        } else {
+                            key.into()
+                        })
+                        .selected(enabled),
                     )
-                    .on_hover_text(hint)
+                    .named(format!("{label}, {}", if enabled { "on" } else { "off" }))
+                    .on_hover_text(label)
                     .clicked()
                 {
                     self.track = i;
@@ -1774,35 +2106,70 @@ impl Studio {
 
     fn import_form(&mut self, ui: &mut Ui) {
         ui.add_enabled_ui(!self.busy, |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 118.0).max(180.0);
-                let edit = ui.add_sized(
-                    vec2(width, 35.0),
-                    egui::TextEdit::singleline(&mut self.url)
-                        .hint_text("Paste a YouTube or YouTube Music link"),
-                );
-                let load = ui.add_sized(vec2(105.0, 35.0), action("Process")).clicked();
-                if load || (edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))) {
-                    match pipeline::parse_source(self.url.trim()) {
-                        Ok(source @ Source::Youtube(_)) => {
-                            ui.close_menu();
-                            self.url.clear();
-                            self.load(ui.ctx(), source);
-                        }
-                        Ok(Source::File(_)) => {
-                            self.error =
-                                Some("Enter a YouTube link or choose an audio file.".into())
-                        }
-                        Err(error) => self.error = Some(error.to_string()),
+            let edit = ui
+                .horizontal(|ui| {
+                    let width = (ui.available_width() - 105.0 - GAP).max(120.0);
+                    let edit = ui
+                        .add_sized(
+                            vec2(width, 35.0),
+                            egui::TextEdit::singleline(&mut self.url)
+                                .hint_text("Paste a YouTube or YouTube Music link"),
+                        )
+                        .named("YouTube or YouTube Music link");
+                    if self.focus_home && self.library.data.recent.is_empty() {
+                        edit.request_focus();
+                        self.focus_home = false;
                     }
-                }
-            });
-            ui.horizontal(|ui| {
+                    if edit.changed() {
+                        self.link_error = None;
+                    }
+                    let load = ui
+                        .add_sized(vec2(105.0, 35.0), action("Split drums"))
+                        .clicked();
+                    if load
+                        || (edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)))
+                    {
+                        match pipeline::parse_source(self.url.trim()) {
+                            Ok(source @ Source::Youtube(_)) => {
+                                self.link_error = None;
+                                ui.close_menu();
+                                self.url.clear();
+                                self.load(ui.ctx(), source);
+                            }
+                            _ => {
+                                self.link_error = Some(if self.url.trim().is_empty() {
+                                    "Paste a YouTube link or choose an audio file."
+                                } else {
+                                    "Paste a link to one YouTube video."
+                                });
+                                edit.request_focus();
+                            }
+                        }
+                    }
+                    edit
+                })
+                .inner;
+            if let Some(message) = self.link_error {
+                edit.ctx.accesskit_node_builder(edit.id, |node| {
+                    node.set_description(message);
+                    node.set_invalid(egui::accesskit::Invalid::True);
+                });
+                let error = ui.colored_label(RED, message);
+                ui.ctx().accesskit_node_builder(error.id, |node| {
+                    node.set_live(egui::accesskit::Live::Assertive)
+                });
+            } else {
+                ui.add_space(
+                    ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y,
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose audio file").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Audio", &["wav", "flac", "mp3"])
                         .pick_file()
                 {
+                    self.link_error = None;
                     ui.close_menu();
                     self.load(ui.ctx(), Source::File(path));
                 }
@@ -1822,7 +2189,11 @@ impl Studio {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for song in &self.library.data.songs {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.busy, Button::new("Open")).clicked() {
+                    if ui
+                        .add_enabled(!self.busy, Button::new("Open"))
+                        .named(format!("Open {}", song.title))
+                        .clicked()
+                    {
                         path = Some(song.path.clone());
                     }
                     ui.vertical(|ui| {
@@ -1838,44 +2209,158 @@ impl Studio {
         }
     }
 
-    fn recent_sessions(&mut self, ui: &mut Ui) {
-        ui.heading("Recent Sessions");
-        let mut open = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in &self.library.data.recent {
-                deck().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .button("Resume")
-                                .on_hover_text(item.path.display().to_string())
-                                .clicked()
-                            {
-                                open = Some(item.path.clone());
-                            }
-                            ui.label(mono(session_details(item), MUTED));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&item.title).strong())
-                                        .truncate(),
-                                );
-                            });
-                        });
-                    });
-                });
+    fn recent_sessions(&mut self, ui: &mut Ui, page_scroll: bool) {
+        let wide = ui.available_width() >= 620.0;
+        let width = ui.available_width() - 12.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Recent sessions").size(21.0).strong());
+            if wide {
+                let start = ui.max_rect().left() + width - 350.0;
+                for (offset, label) in [(0.0, "Length"), (66.0, "Song BPM"), (152.0, "Click")] {
+                    ui.add_space((start + offset - ui.next_widget_position().x).max(0.0));
+                    ui.label(RichText::new(label).size(READOUT).color(MUTED));
+                }
             }
         });
+        let mut open = None;
+        let mut rows = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (index, item) in self.library.data.recent.iter().enumerate() {
+                let (rect, resume) = ui.allocate_exact_size(
+                    vec2(width, if wide { 38.0 } else { 52.0 }),
+                    Sense::click(),
+                );
+                let progress = self.library.data.progress(item);
+                let mode = progress.map_or("—", |p| {
+                    if p.follow_tempo {
+                        "Follow song"
+                    } else {
+                        "Fixed BPM"
+                    }
+                });
+                let looping = progress.is_some_and(|p| p.looping);
+                let mut details = session_details(item);
+                if progress.is_some() {
+                    details.push_str(&format!(" · {mode}"));
+                }
+                if looping {
+                    details.push_str(" · Loop");
+                }
+                resume.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Resume {}, {details}", item.title),
+                    )
+                });
+                if index == 0 && self.focus_home {
+                    resume.request_focus();
+                    self.focus_home = false;
+                }
+                if resume.gained_focus() {
+                    resume.scroll_to_me(None);
+                }
+                if resume.clicked() {
+                    open = Some(item.path.clone());
+                }
+                let active = resume.has_focus() || resume.hovered();
+                if active {
+                    ui.painter().rect_filled(rect, 3, DECK);
+                }
+                if resume.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        3,
+                        Stroke::new(1.5_f32, ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink2(vec2(7.0, 2.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                let title = egui::Label::new(RichText::new(&item.title).size(16.0).strong())
+                    .truncate()
+                    .selectable(false);
+                if wide {
+                    let start = rect.right() - 350.0;
+                    row.allocate_ui_with_layout(
+                        vec2(start - rect.left() - 16.0, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(title);
+                        },
+                    );
+                    let seconds = item.duration.round() as u64;
+                    for (offset, value) in [
+                        (0.0, format!("{}:{:02}", seconds / 60, seconds % 60)),
+                        (66.0, format!("{:.0}", item.bpm)),
+                        (152.0, mode.to_owned()),
+                    ] {
+                        row.add_space((start + offset - row.next_widget_position().x).max(0.0));
+                        row.add(egui::Label::new(mono(value, MUTED)).selectable(false));
+                    }
+                    if looping {
+                        row.add(egui::Label::new(mono("Loop", ACCENT)).selectable(false));
+                    }
+                } else {
+                    row.allocate_ui_with_layout(
+                        vec2(width - 96.0, 46.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add(title);
+                            ui.add(egui::Label::new(mono(details, MUTED)).selectable(false));
+                        },
+                    );
+                }
+                row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new("Resume").color(if active {
+                            ACCENT
+                        } else {
+                            INK
+                        }))
+                        .selectable(false),
+                    );
+                });
+                let resume = resume.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resume
+                    .hover_pos()
+                    .is_some_and(|p| p.x > rect.right() - 76.0)
+                {
+                    resume.on_hover_text(item.path.display().to_string());
+                }
+                if index + 1 < self.library.data.recent.len() {
+                    ui.separator();
+                }
+            }
+        };
+        if page_scroll {
+            rows(ui);
+        } else {
+            let list = egui::ScrollArea::vertical()
+                .id_salt("recent")
+                .show(ui, rows);
+            name_scrollbar(ui, list.id, "Scroll recent sessions");
+        }
         if let Some(path) = open {
             self.open_path(ui.ctx(), path);
         }
     }
 
-    fn empty(&mut self, ui: &mut Ui) {
-        let width = ui.available_width().min(600.0);
-        ui.add_space(if self.busy || self.library.data.recent.is_empty() {
-            (ui.available_height() * 0.27).min(176.0)
+    fn empty(&mut self, ui: &mut Ui, page_scroll: bool) {
+        let returning = !self.library.data.recent.is_empty();
+        let width = ui
+            .available_width()
+            .min(if returning { 720.0 } else { 600.0 });
+        let compact = ui.ctx().screen_rect().height() < 550.0;
+        ui.add_space(if compact {
+            0.0
+        } else if self.busy || !returning {
+            ((ui.available_height() - 230.0).max(0.0) * 0.4).min(176.0)
         } else {
-            35.0
+            8.0
         });
         ui.vertical_centered(|ui| {
             if self.busy {
@@ -1900,23 +2385,43 @@ impl Studio {
                 }
                 self.activity_menu(ui, "View activity");
             } else {
-                ui.label(RichText::new("Load your first song").size(36.0).strong());
-                ui.label(
-                    RichText::new("Separate the drums, set the click, and build your monitor mix.")
+                if returning {
+                    ui.label(RichText::new("Add a practice track").size(21.0).strong());
+                } else if compact {
+                    ui.label(RichText::new("Load your first song").size(21.0).strong());
+                } else {
+                    ui.label(RichText::new("Load your first song").size(36.0).strong());
+                    ui.label(
+                        RichText::new(
+                            "Separate the drums, set the click, and build your monitor mix.",
+                        )
                         .size(15.0)
                         .color(MUTED),
-                );
-                ui.add_space(14.0);
-                ui.allocate_ui(vec2(width, 80.0), |ui| self.import_form(ui));
-                if ui.button("Open practice demo").clicked() {
+                    );
+                    ui.add_space(12.0);
+                }
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    self.import_form(ui)
+                });
+                if ui
+                    .add(Button::new("Open practice demo").frame(false))
+                    .clicked()
+                {
                     self.open_demo();
                 }
                 ui.add_space(12.0);
-                if !self.library.data.recent.is_empty() {
+                if returning {
                     ui.allocate_ui_with_layout(
-                        vec2(width, ui.available_height()),
+                        vec2(
+                            width,
+                            if page_scroll {
+                                0.0
+                            } else {
+                                ui.available_height()
+                            },
+                        ),
                         Layout::top_down(Align::Min),
-                        |ui| self.recent_sessions(ui),
+                        |ui| self.recent_sessions(ui, page_scroll),
                     );
                 }
             }
@@ -1957,7 +2462,7 @@ impl Studio {
                 ui.add(egui::Label::new(&p.line).truncate());
             });
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if let Some(error) = &self.audio_error {
                 ui.label(mono(format!("Audio output · {error}"), RED));
             } else if let Some(s) = session {
@@ -1992,11 +2497,14 @@ impl Studio {
             {
                 self.error = Some(error.to_string());
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if session.is_some() {
-                    ui.label(mono("Space  Play    ← →  Seek    M / S  Mix", MUTED));
+            if session.is_some() {
+                if ui.available_size_before_wrap().x < 280.0 {
+                    ui.end_row();
                 }
-            });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(mono("Space  Play    ← →  Seek    M / S  Mix", MUTED));
+                });
+            }
         });
     }
 
@@ -2077,12 +2585,19 @@ impl eframe::App for Studio {
             self.keyboard(ctx, s);
         }
         egui::TopBottomPanel::top("header")
-            .frame(base(15.0))
+            .frame(base(if ctx.screen_rect().height() < 550.0 {
+                GAP
+            } else {
+                15.0
+            }))
             .show(ctx, |ui| self.header(ui, session.as_ref()));
         egui::TopBottomPanel::bottom("status")
             .frame(base(8.0))
             .show(ctx, |ui| self.status(ui, session.as_deref()));
-        if session.is_some() {
+        let compact = ctx.screen_rect().height() < 680.0
+            || ctx.screen_rect().width() < 920.0
+            || (self.state.expanded.load(Relaxed) && ctx.screen_rect().width() < 1460.0);
+        if session.is_some() && !compact {
             egui::TopBottomPanel::bottom("mixer")
                 .frame(base(8.0))
                 .show(ctx, |ui| self.mixer(ui));
@@ -2105,10 +2620,33 @@ impl eframe::App for Studio {
             .frame(base(12.0))
             .show(ctx, |ui| {
                 if let Some(s) = &session {
-                    self.transport(ui, s);
-                    self.arrangement(ui, s);
+                    if compact {
+                        let area =
+                            egui::ScrollArea::vertical()
+                                .id_salt("practice")
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    self.transport(ui, s);
+                                    ui.allocate_ui(vec2(ui.available_width(), 320.0), |ui| {
+                                        self.arrangement(ui, s)
+                                    });
+                                    self.mixer(ui);
+                                    reveal_focus(ui);
+                                });
+                        name_scrollbar(ui, area.id, "Scroll practice tracks and mixer");
+                    } else {
+                        self.transport(ui, s);
+                        self.arrangement(ui, s);
+                    }
+                } else if ui.available_height() < 330.0 {
+                    let area = egui::ScrollArea::vertical().id_salt("home").show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.empty(ui, true);
+                        reveal_focus(ui);
+                    });
+                    name_scrollbar(ui, area.id, "Scroll song library");
                 } else {
-                    self.empty(ui);
+                    self.empty(ui, false);
                 }
             });
         if self.project.is_some() {
@@ -2144,6 +2682,26 @@ impl Drop for Studio {
     }
 }
 
+fn timeline_page(start: f64, span: f64, duration: f64, time: f64) -> f64 {
+    if span <= 0.0 || (start <= time && time < start + span) {
+        return start;
+    }
+    let pages = ((time - start) / span).floor();
+    (start + pages * span).clamp(0.0, duration - span)
+}
+
+#[test]
+fn zoom_pages_follow_playback_and_loop_without_continuous_scrolling() {
+    let page = |start, time| timeline_page(start, 55.0, 220.0, time);
+    assert_eq!(page(0.0, 54.999), 0.0);
+    assert_eq!(page(0.0, 55.0), 55.0);
+    assert_eq!(page(55.0, 81.616), 55.0);
+    assert_eq!(page(55.0, 180.0), 165.0);
+    assert_eq!(page(165.0, 220.0), 165.0);
+    assert_eq!(page(165.0, 12.0), 0.0);
+    assert_eq!(page(12.5, 67.5), 67.5);
+}
+
 fn visible_tracks(expanded: bool) -> &'static [usize] {
     if expanded {
         &[0, 4, 5, 6, 1, 2, 3]
@@ -2152,10 +2710,27 @@ fn visible_tracks(expanded: bool) -> &'static [usize] {
     }
 }
 
+fn reveal_focus(ui: &Ui) {
+    if let Some(id) = ui.memory(|m| m.focused())
+        && let Some(widget) = ui.ctx().read_response(id)
+        && widget.gained_focus()
+        && ui.min_rect().contains(widget.rect.center())
+    {
+        widget.scroll_to_me(None);
+    }
+}
+
+// egui 0.31 creates the vertical scrollbar as a separate interaction on axis 1.
+fn name_scrollbar(ui: &Ui, area: Id, name: &str) {
+    if let Some(bar) = ui.ctx().read_response(area.with(1_usize)) {
+        bar.named(name);
+    }
+}
+
 fn session_details(session: &SessionInfo) -> String {
     let seconds = session.duration.round() as u64;
     format!(
-        "{}:{:02} · {:.0} BPM",
+        "{}:{:02} · Song BPM {:.0}",
         seconds / 60,
         seconds % 60,
         session.bpm

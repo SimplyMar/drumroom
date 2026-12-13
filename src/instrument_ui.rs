@@ -129,6 +129,9 @@ impl DrumPanel {
                     let _ = std::fs::remove_file(root.join("midi-input.txt"));
                 }
             });
+            if self.port.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
             let hits = self.live.input_hits.load(Relaxed);
             if hits > 0 {
                 let last = self.live.last_note.load(Relaxed);
@@ -186,7 +189,7 @@ impl DrumPanel {
                 }
                 let mut db = audio::db(f32::from_bits(self.live.gain.load(Relaxed))).max(-60.0);
                 if ui
-                    .add(egui::Slider::new(&mut db, -60.0..=0.0).suffix(" dB"))
+                    .add(egui::Slider::new(&mut db, -60.0..=6.0).suffix(" dB"))
                     .changed()
                 {
                     let gain = if db <= -60.0 {

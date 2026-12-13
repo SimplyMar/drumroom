@@ -239,7 +239,7 @@ fn worker(subcommand: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn ffmpeg() -> Command {
+pub(crate) fn ffmpeg() -> Command {
     let mut cmd = media_command("ffmpeg");
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     cmd
