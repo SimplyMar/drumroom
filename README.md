@@ -4,7 +4,15 @@ Drumroom is a Windows practice studio for drummers. Prepare a drumless backing t
 
 ## Install on Windows x64
 
-[Download Drumroom Setup](https://github.com/SimplyMar/drumroom/releases/download/drumroom-v0.4.3/Drumroom-Setup-0.4.3-win-x64.exe). Run the single installer under your Windows account. Full setup downloads several GB of AI models, Python packages and media tools. Keep the setup window open until it finishes. An NVIDIA GPU speeds up analysis. Without CUDA the worker uses the CPU. To resume interrupted downloads, run **Drumroom → Set up or repair local AI** from Start.
+[Download Drumroom Setup](https://github.com/SimplyMar/drumroom/releases/download/drumroom-v0.4.4/Drumroom-Setup-0.4.4-win-x64.exe). Run the single installer under your Windows account. Full setup downloads several GB of AI models, Python packages and media tools. Keep the setup window open until it finishes. An NVIDIA GPU speeds up analysis. Without CUDA the worker uses the CPU. To resume interrupted downloads, run **Drumroom → Set up or repair local AI** from Start.
+
+If AI setup fails, close the message to finish installing Drumroom. Live drums and saved sessions still work. Check the connection and free disk space, then open **Start → Drumroom → Set up or repair local AI**. The installer reuses downloaded tools, packages and models. The setup log is at `%LOCALAPPDATA%\Drumroom\runtime-setup.log`. When reporting a problem, share the failing stage and last error, with personal paths removed.
+
+Setup selects CPU packages when no NVIDIA GPU is detected and tries CPU packages if the CUDA package installation fails. To request CPU packages manually, run this in PowerShell for the default install location.
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Drumroom\installer\install-runtime.ps1" -CpuOnly -Interactive
+~~~
 
 Choose **Offline kit and saved sessions** to play immediately without downloading the AI runtime. Open **Drums** and try Kick, Snare and Hi-hat, or choose a MIDI input. The built-in electronic kit supports 22 General MIDI percussion notes, velocity and open hi-hat choking. SSD samples are separate.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4
+
+- Finish installing Drumroom when local AI setup fails. Show the failed step and keep the log for repair.
+- Use smaller CPU packages on PCs without a detected NVIDIA GPU and fall back to CPU if CUDA packages fail.
+- Limit download retries and preserve previous setup diagnostics.
+
 ## 0.4.3
 
 - Choose an installed ASIO driver in **Output** and save the sample rate and buffer size. Drumroom uses the first stereo pair and can fall back to Windows shared audio.
