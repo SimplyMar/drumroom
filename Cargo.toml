@@ -1,9 +1,11 @@
 [package]
+default-run = "drumroom"
 name = "drumroom"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 
 [dependencies]
+zstd = "0.13"
 anyhow = "1"
 arc-swap = "1"
 cpal = "0.15.3"

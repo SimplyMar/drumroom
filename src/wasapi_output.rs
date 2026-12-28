@@ -62,6 +62,20 @@ impl ExclusiveOutput {
         failed_frames: u32,
         report_error: impl Fn(String) + Send + 'static,
     ) -> Result<(Self, u32)> {
+        // Realtek accepts 160-frame exclusive opens here, then stalls after preroll.
+        // Use the proven 256-frame target only in Auto, leaving manual choices intact.
+        let requested = if bus == OutputBus::Main
+            && requested.frames == 0
+            && requested.rate == 48_000
+            && name.contains("Realtek(R) Audio")
+        {
+            Format {
+                frames: 256,
+                ..requested
+            }
+        } else {
+            requested
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (ready, status) = mpsc::sync_channel(1);

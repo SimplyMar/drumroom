@@ -64,6 +64,7 @@ pub struct Beat {
 
 #[derive(Clone)]
 pub struct Session {
+    pub stream: Option<Arc<crate::buffered::Stream>>,
     pub title: String,
     pub rate: u32,
     pub bits: u16,

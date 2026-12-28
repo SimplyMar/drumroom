@@ -15,6 +15,7 @@ pub fn export(
     parent: &Path,
     report: &Reporter,
 ) -> Result<PathBuf> {
+    let tracks = session.full_audio()?;
     const EXPORT_ORDER: [usize; TRACKS] = [0, 1, 4, 5, 6, 2, 3];
     fs::create_dir_all(parent)?;
     let stem = safe_name(&session.title);
@@ -27,7 +28,7 @@ pub fn export(
         });
         session::write_wav(
             &stage.path().join(format!("{}.wav", FILES[track])),
-            &session.tracks[track],
+            &tracks[track],
             session.rate,
             session.bits,
         )?;

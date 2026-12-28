@@ -152,6 +152,10 @@ pub fn root() -> PathBuf {
         })
 }
 
+pub fn library_root() -> PathBuf {
+    root()
+}
+
 fn app_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -268,7 +272,7 @@ fn format_audio(
     run(cmd, stage, report)
 }
 
-fn video_id(url: &str) -> Result<String> {
+pub(crate) fn video_id(url: &str) -> Result<String> {
     let url = url::Url::parse(url.trim()).context("Enter a valid YouTube video URL")?;
     ensure!(
         matches!(url.scheme(), "https" | "http"),
@@ -300,7 +304,7 @@ fn video_id(url: &str) -> Result<String> {
     Ok(id)
 }
 
-fn digest_file(path: &Path) -> Result<String> {
+pub(crate) fn digest_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("Open {}", path.display()))?;
     let mut digest = Sha256::new();
     std::io::copy(&mut file, &mut digest)?;
@@ -348,6 +352,11 @@ fn ingest(
         return Ok((cached, title, key));
     }
 
+    let packed = cache.join(format!("{key}.{ext}.flac"));
+    if packed.is_file() {
+        status(report, "Import", "Using the losslessly archived source");
+        return Ok((packed, title, key));
+    }
     let downloaded;
     let input = match source {
         Source::File(path) => path,
@@ -605,6 +614,7 @@ pub fn process(source: &Source, settings: Settings, report: &Reporter) -> Result
     ];
     let waves = tracks.each_ref().map(|audio| session::wave(audio));
     let mut session = Session {
+        stream: None,
         edited_grid: false,
         grid_correction: None,
         title,

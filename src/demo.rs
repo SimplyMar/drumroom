@@ -60,6 +60,7 @@ pub fn session() -> Session {
         keys.into(),
     ];
     Session {
+        stream: None,
         title: "Pocket Study · Practice Demo".into(),
         rate,
         bits: 24,

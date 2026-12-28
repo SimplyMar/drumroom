@@ -59,10 +59,18 @@ impl ControlName for egui::Response {
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(4);
 
 enum Event {
+    Optimized(anyhow::Result<String>),
     Outputs(anyhow::Result<Vec<OutputDevice>>),
     Progress(Progress),
     Loaded(anyhow::Result<SessionInfo>),
-    Opened(anyhow::Result<(Box<Session>, PlaybackProgress, SessionInfo)>),
+    Opened(
+        anyhow::Result<(
+            Box<Session>,
+            PlaybackProgress,
+            SessionInfo,
+            Vec<crate::sequence::Hit>,
+        )>,
+    ),
     Saved(anyhow::Result<SessionInfo>),
     Setlist(Vec<anyhow::Result<SessionInfo>>),
     Grid(anyhow::Result<Arc<Session>>),
@@ -88,6 +96,8 @@ enum PlaybackStream {
 }
 
 pub struct Studio {
+    storage: crate::storage::Manager,
+    pattern: Vec<crate::sequence::Hit>,
     state: Arc<Transport>,
     drums: DrumPanel,
     stream: Option<PlaybackStream>,
@@ -186,6 +196,8 @@ impl Studio {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         let mut app = Self {
+            storage: Default::default(),
+            pattern: Vec::new(),
             drums: DrumPanel::new(state.live.clone()),
             state,
             stream: None,
@@ -750,17 +762,7 @@ impl Studio {
         let retry = source.clone();
         let settings = self.settings;
         self.task(ctx, move |report| {
-            Event::Loaded((|| {
-                let session = pipeline::process(&source, settings, report)?;
-                let songs = pipeline::root().join("songs");
-                std::fs::create_dir_all(&songs)?;
-                let folder = tempfile::Builder::new().prefix("song-").tempdir_in(songs)?;
-                let mut progress = Transport::new().progress();
-                progress.loop_b = session.frames as u64;
-                let info = project::save(&folder.path().join("session.iem"), &session, progress)?;
-                let _ = folder.keep();
-                Ok(info)
-            })())
+            Event::Loaded(crate::storage::import(&source, settings, report))
         });
         self.source = Some(retry);
     }
@@ -812,8 +814,9 @@ impl Studio {
                 fraction: None,
             });
             Event::Opened(
-                project::load(&path)
-                    .map(|(session, progress, info)| (Box::new(session), progress, info)),
+                project::load(&path).map(|(session, progress, info, pattern)| {
+                    (Box::new(session), progress, info, pattern)
+                }),
             )
         });
     }
@@ -932,6 +935,7 @@ impl Studio {
         }
         self.save_progress();
         let progress = self.state.progress();
+        let pattern = self.pattern.clone();
         self.task(ctx, move |report| {
             report(Progress {
                 stage: "Saving session",
@@ -942,11 +946,12 @@ impl Studio {
                     .into_owned(),
                 fraction: None,
             });
-            Event::Saved(project::save(&path, &session, progress))
+            Event::Saved(project::save(&path, &session, progress, &pattern))
         });
     }
 
     fn install_session(&mut self, session: Box<Session>) {
+        self.pattern.clear();
         self.state.install(Arc::from(session));
         self.source = None;
         self.project = None;
@@ -997,6 +1002,12 @@ impl Studio {
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.state.session.load().as_ref()
+            && let Some(stream) = &session.stream
+            && let Some(error) = stream.error.get()
+        {
+            self.error = Some(error.clone());
+        }
         if let Some(error) = self.library.errors.try_iter().last() {
             self.library_error = Some(error);
         }
@@ -1016,18 +1027,27 @@ impl Studio {
                     self.progress = Some(progress);
                     continue;
                 }
+                Event::Optimized(result) => result.map(|msg| {
+                    self.notice = msg;
+                    self.storage.refresh(&self.library.data.songs);
+                }),
                 Event::Loaded(result) => result.map(|song| {
+                    self.library.data.songs.retain(|s| s.path != song.path);
                     self.library.data.songs.insert(0, song);
+                    if self.storage.open {
+                        self.storage.refresh(&self.library.data.songs);
+                    }
                     self.library.persist();
                     self.show_songs = true;
                     self.show_setlist = false;
                     self.notice = "Song ready in Songs".into();
                 }),
-                Event::Opened(result) => result.map(|(session, progress, project)| {
+                Event::Opened(result) => result.map(|(session, progress, project, pattern)| {
                     self.save_progress();
                     let progress = self.library.data.progress(&project).unwrap_or(progress);
                     let frames = session.frames as u64;
                     self.install_session(session);
+                    self.pattern = pattern;
                     self.state.restore_progress(progress, frames);
                     self.remember_project(project);
                     self.notice = "Saved session opened".into();
@@ -1292,7 +1312,7 @@ impl Studio {
             ui.label(RichText::new("Drumroom").size(22.0).strong());
             // Paint in reading order so Tab follows the menu from left to right.
             let has_next = !self.library.data.setlist.is_empty();
-            let menu_width = if has_next { 696.0 } else { 600.0 };
+            let menu_width = if has_next { 778.0 } else { 682.0 };
             ui.add_space((ui.available_size_before_wrap().x - menu_width).max(0.0));
             ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
             if !self.library.data.setlist.is_empty() {
@@ -1323,6 +1343,10 @@ impl Studio {
             self.output_menu(ui);
             self.settings_menu(ui);
             self.activity_menu(ui, "Activity");
+            if ui.button("Storage").clicked() {
+                self.storage.refresh(&self.library.data.songs);
+                self.storage.open = true;
+            }
         });
     }
 
@@ -2714,6 +2738,18 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
         self.drums.tick(ctx);
+        if self.storage.open {
+            match self.storage.show(ctx, self.busy) {
+                Ok(Some(paths)) => {
+                    self.pause_for_load();
+                    self.task(ctx, move |report| {
+                        Event::Optimized(crate::storage::optimize(paths, report))
+                    });
+                }
+                Err(e) => self.error = Some(e.to_string()),
+                _ => {}
+            }
+        }
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.state.stop_sound_check();
         }

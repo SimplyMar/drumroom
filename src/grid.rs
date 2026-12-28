@@ -171,6 +171,7 @@ mod tests {
         assert_eq!(corrected[first + 4].bar, 2);
         assert_eq!(corrected[first - 1].bar, 0);
         let session = Session {
+            stream: None,
             title: "Timing check".into(),
             rate: 48_000,
             bits: 24,

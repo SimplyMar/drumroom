@@ -54,14 +54,16 @@ pub fn render(source: Arc<Session>, percent: u8, report: &Reporter) -> Result<Pr
     // Stretch all stems in one pass so the same timing correction is applied to every channel.
     let mut writer = BufWriter::with_capacity(256 * 1024, File::create(&input)?);
     let mut packed = [0u8; FRAME_BYTES];
+    let audio = source.full_audio()?;
     for frame in 0..source.frames {
         for (&stem, bytes) in STEMS.iter().zip(packed.as_chunks_mut::<8>().0) {
-            let [left, right] = source.tracks[stem].get(frame).copied().unwrap_or([0.0; 2]);
+            let [left, right] = audio[stem].get(frame).copied().unwrap_or([0.0; 2]);
             bytes[..4].copy_from_slice(&left.to_le_bytes());
             bytes[4..].copy_from_slice(&right.to_le_bytes());
         }
         writer.write_all(&packed)?;
     }
+    drop(audio);
     writer.flush()?;
     drop(writer);
 

@@ -1,5 +1,7 @@
 use crate::{
     audio::PlaybackProgress,
+    buffered::Stream,
+    codec, encoded,
     grid::GridCorrection,
     session::{self, Audio, Beat, Frame, Marker, Session, TRACKS},
 };
@@ -8,19 +10,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-// The versioned header precedes JSON metadata and seven interleaved stereo f32 tracks.
-const MAGIC: &[u8; 8] = b"DIEM\0\0\0\x01";
 const MAX_METADATA: usize = 16 * 1024 * 1024;
 const FRAME_BYTES: usize = size_of::<Frame>();
 const BLOCK_FRAMES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 struct Metadata {
+    #[serde(default)]
+    pattern: Vec<crate::sequence::Hit>,
     title: String,
     rate: u32,
     bits: u16,
@@ -44,8 +46,24 @@ pub struct SessionInfo {
     pub bpm: f64,
 }
 
-pub fn save(path: &Path, session: &Session, progress: PlaybackProgress) -> Result<SessionInfo> {
+pub fn save(
+    path: &Path,
+    session: &Session,
+    progress: PlaybackProgress,
+    pattern: &[crate::sequence::Hit],
+) -> Result<SessionInfo> {
+    save_mode(path, session, progress, pattern, 0)
+}
+
+pub fn save_mode(
+    path: &Path,
+    session: &Session,
+    progress: PlaybackProgress,
+    pattern: &[crate::sequence::Hit],
+    mode: u8,
+) -> Result<SessionInfo> {
     let metadata = serde_json::to_vec(&Metadata {
+        pattern: pattern.to_vec(),
         title: session.title.clone(),
         rate: session.rate,
         bits: session.bits,
@@ -61,11 +79,9 @@ pub fn save(path: &Path, session: &Session, progress: PlaybackProgress) -> Resul
         metadata.len() <= MAX_METADATA,
         "Session metadata is too large"
     );
+    let all = session.full_audio()?;
     ensure!(
-        session
-            .tracks
-            .iter()
-            .all(|track| track.len() == session.frames),
+        all.iter().all(|track| track.len() == session.frames),
         "Session tracks have different lengths"
     );
     let parent = path
@@ -73,24 +89,34 @@ pub fn save(path: &Path, session: &Session, progress: PlaybackProgress) -> Resul
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut writer = BufWriter::new(staged.as_file_mut());
-        writer.write_all(MAGIC)?;
-        writer.write_all(&(metadata.len() as u32).to_le_bytes())?;
-        writer.write_all(&metadata)?;
-        let mut bytes = [0; BLOCK_FRAMES * FRAME_BYTES];
-        for track in &session.tracks {
-            for frames in track.chunks(BLOCK_FRAMES) {
-                for (frame, buffer) in frames.iter().zip(bytes.as_chunks_mut::<FRAME_BYTES>().0) {
-                    buffer[..4].copy_from_slice(&frame[0].to_le_bytes());
-                    buffer[4..].copy_from_slice(&frame[1].to_le_bytes());
-                }
-                writer.write_all(&bytes[..frames.len() * FRAME_BYTES])?;
-            }
-        }
-        writer.flush()?;
+    let tracks = all.each_ref().map(|v| v.as_ref());
+    if mode == 0 {
+        codec::encode(staged.as_file_mut(), &metadata, tracks)?;
+    } else {
+        encoded::write(staged.as_file_mut(), &metadata, tracks, session.rate, mode)?;
     }
     staged.as_file().sync_all()?;
+    // Validate the temporary file before replacing any previous session.
+    if mode == 0 {
+        let mut file = File::open(staged.path())?;
+        let (_, check) = codec::header(&mut file)?;
+        ensure!(check == metadata, "Metadata changed");
+        let (idx, end) = codec::index(&mut file, &check)?;
+        let (src, _) = codec::Source::parse(file, session.frames, &check, &idx, end)?;
+        for i in 0..src.count() {
+            let decoded = src.block(i)?;
+            let start = i * codec::BLOCK;
+            for (a, b) in tracks.iter().zip(&decoded) {
+                ensure!(
+                    bytemuck::cast_slice::<_, u8>(&a[start..start + b.len()])
+                        == bytemuck::cast_slice::<_, u8>(b),
+                    "Lossless verification failed"
+                );
+            }
+        }
+    } else {
+        load(staged.path())?;
+    }
     staged
         .persist(path)
         .with_context(|| format!("Save {}", path.display()))?;
@@ -98,7 +124,7 @@ pub fn save(path: &Path, session: &Session, progress: PlaybackProgress) -> Resul
 }
 
 pub fn inspect(path: &Path) -> Result<SessionInfo> {
-    read_header(path).map(|(_, _, info)| info)
+    read_header(path).map(|(_, _, info, _)| info)
 }
 
 fn valid_beats(beats: &[Beat], duration: f64) -> bool {
@@ -109,7 +135,8 @@ fn valid_beats(beats: &[Beat], duration: f64) -> bool {
             .all(|beat| (0.0..=duration).contains(&beat.time))
 }
 
-fn read_header(path: &Path) -> Result<(BufReader<File>, Metadata, SessionInfo)> {
+type Header = (BufReader<File>, Metadata, SessionInfo, Option<Vec<u8>>);
+fn read_header(path: &Path) -> Result<Header> {
     let path = path
         .canonicalize()
         .with_context(|| format!("Open {}", path.display()))?;
@@ -117,22 +144,12 @@ fn read_header(path: &Path) -> Result<(BufReader<File>, Metadata, SessionInfo)> 
     let file_metadata = file.metadata()?;
     let file_size = file_metadata.len();
     let mut reader = BufReader::new(file);
-    let mut header = [0; 12];
-    reader
-        .read_exact(&mut header)
-        .context("Read session header")?;
-    ensure!(&header[..8] == MAGIC, "Unsupported session file");
-    let metadata_size = u32::from_le_bytes(header[8..].try_into()?) as usize;
-    ensure!(
-        metadata_size <= MAX_METADATA && (metadata_size + header.len()) as u64 <= file_size,
-        "Invalid session metadata size"
-    );
-    let mut bytes = vec![0; metadata_size];
-    reader.read_exact(&mut bytes)?;
+    let (packed, bytes) = codec::header(&mut reader)?;
     let metadata: Metadata = serde_json::from_slice(&bytes).context("Read session metadata")?;
     ensure!(
-        (metadata.frames as u64).checked_mul((TRACKS * FRAME_BYTES) as u64)
-            == Some(file_size - (metadata_size + header.len()) as u64),
+        packed
+            || (metadata.frames as u64).checked_mul((TRACKS * FRAME_BYTES) as u64)
+                == Some(file_size - (bytes.len() + 12) as u64),
         "Session audio is incomplete or has an incorrect length"
     );
     let duration = metadata.frames as f64 / f64::from(metadata.rate);
@@ -152,6 +169,10 @@ fn read_header(path: &Path) -> Result<(BufReader<File>, Metadata, SessionInfo)> 
                 .iter()
                 .all(|gain| (0.0..=2.0).contains(gain)),
         "Invalid session timing or mixer settings"
+    );
+    ensure!(
+        crate::sequence::valid(&metadata.pattern, metadata.frames as u64),
+        "Invalid MIDI pattern"
     );
     if let Some(grid) = &metadata.grid_correction {
         ensure!(
@@ -174,7 +195,16 @@ fn read_header(path: &Path) -> Result<(BufReader<File>, Metadata, SessionInfo)> 
     }
     let mut revision = Sha256::new();
     revision.update(&bytes);
-    revision.update(file_size.to_le_bytes());
+    // Preserve revision identity across bit-exact v1 -> v2 repacks.
+    let logical = if packed {
+        (metadata.frames as u64)
+            .checked_mul(56)
+            .and_then(|n| n.checked_add(12 + bytes.len() as u64))
+            .context("Session length overflow")?
+    } else {
+        file_size
+    };
+    revision.update(logical.to_le_bytes());
     if let Ok(modified) = file_metadata.modified()
         && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
     {
@@ -187,33 +217,61 @@ fn read_header(path: &Path) -> Result<(BufReader<File>, Metadata, SessionInfo)> 
         duration: (duration - metadata.lead).max(0.0),
         bpm: 60.0 / session::median(&mut intervals),
     };
-    Ok((reader, metadata, info))
+    Ok((reader, metadata, info, packed.then_some(bytes)))
 }
 
-pub fn load(path: &Path) -> Result<(Session, PlaybackProgress, SessionInfo)> {
-    let (mut reader, metadata, info) = read_header(path)?;
-    let mut tracks = Vec::<Audio>::with_capacity(TRACKS);
-    let mut bytes = [0; BLOCK_FRAMES * FRAME_BYTES];
-    for _ in 0..TRACKS {
-        let mut track = Vec::new();
-        track.try_reserve_exact(metadata.frames)?;
-        while track.len() < metadata.frames {
-            let frames = BLOCK_FRAMES.min(metadata.frames - track.len());
-            let block = &mut bytes[..frames * FRAME_BYTES];
-            reader.read_exact(block)?;
-            for frame in block.as_chunks::<FRAME_BYTES>().0 {
-                track.push([
-                    f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]),
-                    f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]),
-                ]);
-            }
+pub fn load(
+    path: &Path,
+) -> Result<(
+    Session,
+    PlaybackProgress,
+    SessionInfo,
+    Vec<crate::sequence::Hit>,
+)> {
+    let (mut reader, metadata, info, packed) = read_header(path)?;
+    let (tracks, waves, stream) = if let Some(meta) = packed {
+        let mut f = reader.into_inner();
+        let (idx, end) = codec::index(&mut f, &meta)?;
+        if idx[0] == 0 {
+            let (source, peaks) = codec::Source::parse(f, metadata.frames, &meta, &idx, end)?;
+            let stream = Stream::open(source)?;
+            (
+                std::array::from_fn(|_| Audio::from([])),
+                peaks,
+                Some(stream),
+            )
+        } else {
+            let tracks = encoded::read(f, &meta, &idx, end, metadata.frames, metadata.rate)?
+                .map(Audio::from);
+            let peaks = tracks.each_ref().map(|v| session::wave(v));
+            (tracks, peaks, None)
         }
-        tracks.push(track.into());
-    }
-    let tracks: [Audio; TRACKS] = tracks.try_into().expect("one buffer per track");
-    let waves = tracks.each_ref().map(|track| session::wave(track));
+    } else {
+        let mut tracks = Vec::<Audio>::with_capacity(TRACKS);
+        let mut bytes = [0; BLOCK_FRAMES * FRAME_BYTES];
+        for _ in 0..TRACKS {
+            let mut track = Vec::new();
+            track.try_reserve_exact(metadata.frames)?;
+            while track.len() < metadata.frames {
+                let frames = BLOCK_FRAMES.min(metadata.frames - track.len());
+                let block = &mut bytes[..frames * FRAME_BYTES];
+                reader.read_exact(block)?;
+                for frame in block.as_chunks::<FRAME_BYTES>().0 {
+                    track.push([
+                        f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]),
+                        f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]),
+                    ]);
+                }
+            }
+            tracks.push(track.into());
+        }
+        let tracks: [Audio; TRACKS] = tracks.try_into().expect("one buffer per track");
+        let waves = tracks.each_ref().map(|track| session::wave(track));
+        (tracks, waves, None)
+    };
     Ok((
         Session {
+            stream,
             title: metadata.title,
             rate: metadata.rate,
             bits: metadata.bits,
@@ -228,6 +286,7 @@ pub fn load(path: &Path) -> Result<(Session, PlaybackProgress, SessionInfo)> {
         },
         metadata.progress,
         info,
+        metadata.pattern,
     ))
 }
 
@@ -257,6 +316,7 @@ mod tests {
         edit.anchor(0, 0.005);
         edit.anchor(3, 0.07);
         let session = Session {
+            stream: None,
             title: "Practice".into(),
             rate: 48_000,
             bits: 24,
@@ -287,13 +347,34 @@ mod tests {
 
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Practice.iem");
-        save(&path, &session, progress).unwrap();
+        save(
+            &path,
+            &session,
+            progress,
+            &[crate::sequence::Hit {
+                at: 12,
+                note: 38,
+                velocity: 80,
+            }],
+        )
+        .unwrap();
         progress.cursor = 600;
-        save(&path, &session, progress).unwrap();
+        save(
+            &path,
+            &session,
+            progress,
+            &[crate::sequence::Hit {
+                at: 12,
+                note: 38,
+                velocity: 80,
+            }],
+        )
+        .unwrap();
 
-        let (opened, recalled, info) = load(&path).unwrap();
+        let (opened, recalled, info, pattern) = load(&path).unwrap();
+        assert_eq!(pattern[0].note, 38);
         assert_eq!(info.revision, inspect(&path).unwrap().revision);
-        assert_eq!(opened.tracks, session.tracks);
+        assert_eq!(opened.full_audio().unwrap(), session.tracks);
         assert_eq!(opened.waves, session.waves);
         assert!((opened.beats[1].time - session.beats[1].time).abs() < 1e-12);
         assert!(opened.edited_grid);

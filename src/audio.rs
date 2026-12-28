@@ -118,6 +118,11 @@ impl Transport {
     }
 
     pub fn seek_to(&self, frame: u64) {
+        if let Some(session) = self.session.load().as_ref()
+            && let Some(stream) = &session.stream
+        {
+            stream.seek(frame as usize);
+        }
         self.cursor.store(frame, Relaxed);
         self.seek.store(frame, Relaxed);
         self.second_seek.store(frame, Relaxed);
@@ -352,6 +357,33 @@ pub(crate) fn output_renderer<T: SizedSample + FromSample<f32>>(
                     0x0f
                 }
                 != 0;
+            let playing = playing.filter(|song| {
+                if practice.is_some() {
+                    return true;
+                }
+                if let Some(stream) = &song.stream {
+                    if stream.error.get().is_some() {
+                        transport.playing.store(false, Relaxed);
+                        return false;
+                    }
+                    let end = (position + step * (data.len() / channels) as f64 + 1.) as usize;
+                    if !stream.ready(position as usize, end, looping.then_some(a as usize), main) {
+                        return false;
+                    }
+                    if looping
+                        && end >= b as usize
+                        && !stream.ready(
+                            a as usize,
+                            (a + step * (data.len() / channels) as f64 + 1.) as usize,
+                            None,
+                            false,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
             let input_ratio = f64::from(transport.live.main_rate.load(Relaxed)) / output_rate;
             let second_gain = f32::from_bits(transport.second_gain.load(Relaxed));
             for chunk in data.chunks_mut(channels * BLOCK) {
@@ -629,8 +661,14 @@ impl Mix {
                     .map(|value| value * gain)
             } else {
                 let samples = practice.map_or(&*session.tracks[i], |audio| audio.track(i));
-                let x = samples.get(index).copied().unwrap_or([0.0; 2]);
-                let y = samples.get(index + 1).copied().unwrap_or(x);
+                let (x, y) = if samples.is_empty()
+                    && let Some(stream) = session.stream.as_ref()
+                {
+                    stream.pair(i, index)
+                } else {
+                    let x = samples.get(index).copied().unwrap_or([0.; 2]);
+                    (x, samples.get(index + 1).copied().unwrap_or(x))
+                };
                 std::array::from_fn(|c| (x[c] + (y[c] - x[c]) * fraction) * gain)
             };
             *peak = peak.max(frame[0].abs()).max(frame[1].abs());
@@ -673,6 +711,7 @@ mod tests {
         ]
         .map(|frame| Arc::from([frame; 2]));
         Session {
+            stream: None,
             edited_grid: false,
             grid_correction: None,
             title: "Routing fixture".into(),
