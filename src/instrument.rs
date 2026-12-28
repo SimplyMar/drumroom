@@ -334,6 +334,11 @@ impl DrumKit {
         Ok(open)
     }
 
+    #[cfg(test)]
+    pub fn latency_samples(&self) -> u32 {
+        self.plugin.lock().unwrap().latency_samples()
+    }
+
     pub fn save(&self) -> Result<()> {
         let state = self
             .plugin

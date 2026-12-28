@@ -8,7 +8,13 @@ Drumroom is a Windows practice studio for drummers. Prepare a drumless backing t
 
 Choose **Offline kit and saved sessions** to play immediately without downloading the AI runtime. Open **Drums** and try Kick, Snare and Hi-hat, or choose a MIDI input. The built-in electronic kit supports 22 General MIDI percussion notes, velocity and open hi-hat choking. SSD samples are separate.
 
-**Output → Low latency** requests WASAPI exclusive stereo at 48 kHz by default. Choose 44.1, 48 or 96 kHz and an automatic or manual main buffer (64, 128, 192, 256, 512 or 1024 frames). Windows controls the format in shared mode. Drumroom checks callbacks before accepting a buffer and falls back to shared audio if exclusive access fails. The displayed milliseconds describe one buffer. USB MIDI, drivers and converters add latency. Use wired headphones. Disable exclusive access to share audio with other apps or start with `--shared`.
+**Output → Low latency** requests WASAPI exclusive stereo at 48 kHz by default. Choose 44.1, 48 or 96 kHz and an automatic or manual main buffer (64, 96, 128, 192, 256, 512 or 1024 frames). Windows controls the format in shared mode. Drumroom checks callbacks before accepting a buffer and falls back to shared audio if exclusive access fails. The displayed milliseconds describe one buffer. USB MIDI, drivers and converters add latency. Use wired headphones. Disable exclusive access to share audio with other apps or start with `--shared`.
+
+### ASIO output in the local build
+
+Open **Output**, choose an installed ASIO driver in the first dropdown and set the sample rate and buffer. For ASIO4ALL v2 try 48 kHz at 64 frames, then 96 or 128 if you hear clicks. Drumroom uses the first stereo pair. Select **Windows audio** to return to WASAPI. The second output still uses Windows audio. Use a different device for it.
+
+The menu shows the actual buffer duration and the driver's output estimate when available. Long gaps count intervals of at least two buffers. Slow renders count mixes that exceeded one buffer. Driver alerts count polls with overload or resync notifications. Counters restart when the stream opens. These readings do not measure the time from a physical pad hit to sound at the headphones.
 
 ## Session storage
 

@@ -85,6 +85,8 @@ struct Edit {
 }
 
 enum PlaybackStream {
+    #[cfg(windows)]
+    Asio(crate::asio_output::Asio),
     Shared {
         _stream: cpal::Stream,
     },
@@ -104,6 +106,10 @@ pub struct Studio {
     low_latency: bool,
     #[cfg(windows)]
     format: crate::wasapi_output::Format,
+    #[cfg(windows)]
+    asio: Option<String>,
+    #[cfg(windows)]
+    drivers: Vec<String>,
     second_output: Option<(String, PlaybackStream)>,
     second_events: mpsc::Receiver<String>,
     device: String,
@@ -204,6 +210,17 @@ impl Studio {
             low_latency,
             #[cfg(windows)]
             format: crate::wasapi_output::Format::load(),
+            #[cfg(windows)]
+            asio: if low_latency {
+                std::fs::read(pipeline::root().join("asio.json"))
+                    .ok()
+                    .and_then(|data| serde_json::from_slice(&data).ok())
+                    .flatten()
+            } else {
+                None
+            },
+            #[cfg(windows)]
+            drivers: crate::asio_output::drivers(),
             second_output: None,
             second_events: mpsc::channel().1,
             device: "No output connected".into(),
@@ -298,6 +315,28 @@ impl Studio {
         let playing = self.state.playing.swap(false, Relaxed);
         let opened = (|| -> anyhow::Result<(PlaybackStream, u16, u32)> {
             #[cfg(windows)]
+            if let Some(driver) = self.asio.clone() {
+                self.stream = None;
+                match crate::asio_output::Asio::open(
+                    driver.clone(),
+                    self.format,
+                    self.state.clone(),
+                    report_error.clone(),
+                    Default::default(),
+                ) {
+                    Ok(stream) => {
+                        self.notice = format!("ASIO · {driver} · {} frames", stream.frames);
+                        return Ok((PlaybackStream::Asio(stream), 2, self.format.rate));
+                    }
+                    Err(e) => {
+                        self.asio = None;
+                        self.low_latency = false;
+                        let _ = crate::instrument_ui::write_settings("asio.json", &self.asio);
+                        self.notice = format!("Cannot open {driver}: {e:#}. Using Windows audio.");
+                    }
+                }
+            }
+            #[cfg(windows)]
             if self.low_latency {
                 match crate::wasapi_output::ExclusiveOutput::open(
                     output.name.clone(),
@@ -354,6 +393,10 @@ impl Studio {
             self.disconnect_second_output();
         }
         self.device = output.name;
+        #[cfg(windows)]
+        if let Some(name) = &self.asio {
+            self.device = format!("ASIO · {name}");
+        }
         self.channels = channels;
         self.audio_error = None;
         self.audio_events = events;
@@ -436,10 +479,33 @@ impl Studio {
     #[cfg(windows)]
     fn format_controls(&mut self, ui: &mut Ui) -> bool {
         use crate::wasapi_output::Format;
-        let toggled = ui
-            .checkbox(&mut self.low_latency, "Low latency · exclusive access")
-            .on_hover_text("Turn off to share audio with other apps.")
-            .changed();
+        let previous = self.asio.clone();
+        let old_mode = self.low_latency;
+        egui::ComboBox::from_id_salt("audio-backend")
+            .selected_text(self.asio.as_deref().unwrap_or("Windows audio"))
+            .width(220.)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.asio, None, "Windows audio");
+                for name in &self.drivers {
+                    ui.selectable_value(
+                        &mut self.asio,
+                        Some(name.clone()),
+                        format!("ASIO · {name}"),
+                    );
+                }
+            });
+        if self.asio.is_none() {
+            ui.checkbox(&mut self.low_latency, "Low latency · exclusive access")
+                .on_hover_text("Turn off to share audio with other apps.");
+        } else {
+            self.low_latency = true;
+        }
+        if previous != self.asio
+            && let Err(e) = crate::instrument_ui::write_settings("asio.json", &self.asio)
+        {
+            self.notice = e.to_string();
+        }
+        let toggled = previous != self.asio || old_mode != self.low_latency;
         let old = self.format;
         if self.low_latency {
             ui.horizontal(|ui| {
@@ -526,6 +592,15 @@ impl Studio {
         let menu = ui.menu_button("Output", |ui| {
             ui.label(format!("Main: {}", self.device));
             self.output_mode(ui);
+            #[cfg(windows)]
+            if let Some(PlaybackStream::Asio(a))=&self.stream {
+                let ms=1000.0/self.format.rate as f64;
+                ui.label(format!("{} frames · {:.2} ms buffer",a.frames,ms*a.frames as f64));
+                let n=a.stats.latency.load(Relaxed);
+                if n>0 {ui.label(format!("Estimated output · {:.2} ms",ms*n as f64));}
+                ui.small(format!("Long gaps {} · Slow renders {} · Driver alerts {}",a.stats.gaps.load(Relaxed),a.stats.overruns.load(Relaxed),a.stats.overload.load(Relaxed)))
+                  .on_hover_text("Gaps ≥ two buffers, render time over one buffer, and overload or resync notifications since opening.");
+            }
             #[cfg(windows)]
             if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
                 ui.label(format!(
@@ -615,6 +690,8 @@ impl Studio {
             ui.separator();
             self.sound_check(ui);
             ui.separator();
+            #[cfg(windows)]
+            if self.asio.is_some() { return None; }
             if ui.button("Windows default").clicked() {
                 ui.close_menu();
                 return Some((audio::requested_output(None), None));
@@ -649,6 +726,10 @@ impl Studio {
         });
         let open = menu.inner.is_some();
         if open && !self.output_menu_open {
+            #[cfg(windows)]
+            {
+                self.drivers = crate::asio_output::drivers();
+            }
             self.scan_outputs(ui.ctx());
         }
         self.output_menu_open = open;
@@ -1101,6 +1182,21 @@ impl Studio {
             self.notice = format!("Second output disconnected: {error}");
         }
         if let Ok(error) = self.audio_events.try_recv() {
+            #[cfg(windows)]
+            if matches!(self.stream, Some(PlaybackStream::Asio(_))) {
+                self.stream = None;
+                self.asio = None;
+                self.low_latency = false;
+                let _ = crate::instrument_ui::write_settings("asio.json", &self.asio);
+                if audio::requested_output(None)
+                    .and_then(|out| self.switch_output(ctx, out))
+                    .is_ok()
+                {
+                    self.notice =
+                        format!("ASIO stopped: {error}. Switched to Windows shared audio.");
+                    return;
+                }
+            }
             #[cfg(windows)]
             if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
                 let failed = *frames;
