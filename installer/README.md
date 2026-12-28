@@ -6,7 +6,7 @@ From the repo root, supply the path to the original wheel:
 
 ~~~powershell
 cargo build --release --locked
-$version = '0.3.0'
+$version = '0.4.0'
 $build = (Resolve-Path 'target/release').Path
 $wheelName = 'madmom-0.16.1-cp312-cp312-win_amd64.whl'
 $original = (rg --files (uv cache dir) -g $wheelName | Select-Object -First 1)

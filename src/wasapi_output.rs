@@ -10,6 +10,44 @@ use std::{
 };
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Format {
+    pub rate: u32,
+    pub frames: u32,
+}
+
+impl Default for Format {
+    fn default() -> Self {
+        Self {
+            rate: 48000,
+            frames: 0,
+        }
+    }
+}
+
+impl Format {
+    pub const RATES: [u32; 3] = [44100, 48000, 96000];
+    pub const BUFFERS: [u32; 7] = [0, 64, 128, 192, 256, 512, 1024];
+
+    pub fn load() -> Self {
+        std::fs::read(crate::pipeline::root().join("audio-format.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
+            .filter(|f| Self::RATES.contains(&f.rate) && Self::BUFFERS.contains(&f.frames))
+            .unwrap_or_default()
+    }
+
+    fn candidates(self, bus: OutputBus, failed: u32) -> Vec<u32> {
+        if bus == OutputBus::Second {
+            return vec![self.rate / 100];
+        }
+        let mut choices = vec![self.frames, 256, self.rate / 100];
+        choices.retain(|&frames| frames >= self.frames && (failed == 0 || frames > failed));
+        choices.dedup();
+        choices
+    }
+}
+
 pub struct ExclusiveOutput {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -20,6 +58,7 @@ impl ExclusiveOutput {
         name: String,
         transport: Arc<Transport>,
         bus: OutputBus,
+        requested: Format,
         failed_frames: u32,
         report_error: impl Fn(String) + Send + 'static,
     ) -> Result<(Self, u32)> {
@@ -30,22 +69,18 @@ impl ExclusiveOutput {
             .name("Drumroom WASAPI".into())
             .spawn(move || {
                 let mut started = false;
-                let periods: &[i64] = if bus == OutputBus::Second || failed_frames >= 256 {
-                    &[100_000]
-                } else if failed_frames > 0 {
-                    &[53_333, 100_000]
-                } else {
-                    &[0, 53_333, 100_000]
-                };
-                let mut result = Ok(());
-                for &period in periods {
+                let mut result = Err(anyhow!("No larger exclusive buffer available"));
+                for frames in requested.candidates(bus, failed_frames) {
                     result = render_device(
                         &name,
                         transport.clone(),
                         bus,
                         &stopping,
                         &ready,
-                        period,
+                        Format {
+                            frames,
+                            ..requested
+                        },
                         &mut started,
                     );
                     if started || result.is_ok() {
@@ -92,13 +127,17 @@ fn render_device(
     bus: OutputBus,
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<u32, String>>,
-    desired_period: i64,
+    requested: Format,
     started: &mut bool,
 ) -> Result<()> {
     initialize_mta().ok()?;
     let collection = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     let device = collection.get_device_with_name(name)?;
-    let format = WaveFormat::new(16, 16, SampleType::Int, 48_000, 2, None).to_waveformatex()?;
+    let rate = requested.rate;
+    let desired_period =
+        (i64::from(requested.frames) * 10_000_000 + i64::from(rate) / 2) / i64::from(rate);
+    let format =
+        WaveFormat::new(16, 16, SampleType::Int, rate as usize, 2, None).to_waveformatex()?;
     let mut client = device.get_iaudioclient()?;
     let (_, minimum) = client.get_device_period()?;
 
@@ -111,11 +150,11 @@ fn render_device(
     let output = client.get_audiorenderclient()?;
     let mut samples = vec![0i16; frames as usize * 2];
 
-    let mut render = output_renderer(2, 48_000, transport, bus);
+    let mut render = output_renderer(2, rate, transport, bus);
     output.write_to_device(bytemuck::cast_slice(&samples), None)?;
     client.start_stream()?;
     // A successful Start alone does not prove the driver delivers callbacks.
-    for _ in 0..(4800 / frames.max(1)).max(12) {
+    for _ in 0..(rate / 10 / frames.max(1)).max(12) {
         if let Err(error) = event.wait_for_event(350) {
             let _ = client.stop_stream();
             return Err(error).context("WASAPI startup timeout");

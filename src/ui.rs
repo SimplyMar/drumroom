@@ -92,6 +92,8 @@ pub struct Studio {
     drums: DrumPanel,
     stream: Option<PlaybackStream>,
     low_latency: bool,
+    #[cfg(windows)]
+    format: crate::wasapi_output::Format,
     second_output: Option<(String, PlaybackStream)>,
     second_events: mpsc::Receiver<String>,
     device: String,
@@ -188,6 +190,8 @@ impl Studio {
             state,
             stream: None,
             low_latency,
+            #[cfg(windows)]
+            format: crate::wasapi_output::Format::load(),
             second_output: None,
             second_events: mpsc::channel().1,
             device: "No output connected".into(),
@@ -287,6 +291,7 @@ impl Studio {
                     output.name.clone(),
                     self.state.clone(),
                     OutputBus::Main,
+                    self.format,
                     failed_frames,
                     report_error.clone(),
                 ) {
@@ -298,7 +303,7 @@ impl Studio {
                                 frames,
                             },
                             2,
-                            48_000,
+                            self.format.rate,
                         ));
                     }
                     Err(error) => {
@@ -363,6 +368,7 @@ impl Studio {
                     output.name.clone(),
                     self.state.clone(),
                     OutputBus::Second,
+                    self.format,
                     0,
                     report_error.clone(),
                 ) {
@@ -415,13 +421,53 @@ impl Studio {
         });
     }
 
+    #[cfg(windows)]
+    fn format_controls(&mut self, ui: &mut Ui) -> bool {
+        use crate::wasapi_output::Format;
+        let toggled = ui
+            .checkbox(&mut self.low_latency, "Low latency · exclusive access")
+            .on_hover_text("Turn off to share audio with other apps.")
+            .changed();
+        let old = self.format;
+        if self.low_latency {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("device-rate")
+                    .width(104.)
+                    .selected_text(format!("{} Hz", self.format.rate))
+                    .show_ui(ui, |ui| {
+                        for rate in Format::RATES {
+                            ui.selectable_value(&mut self.format.rate, rate, format!("{rate} Hz"));
+                        }
+                    });
+                let label = |frames| {
+                    if frames == 0 {
+                        "Auto buffer".to_string()
+                    } else {
+                        format!("{frames} frames")
+                    }
+                };
+                egui::ComboBox::from_id_salt("device-buffer")
+                    .width(116.)
+                    .selected_text(label(self.format.frames))
+                    .show_ui(ui, |ui| {
+                        for frames in Format::BUFFERS {
+                            ui.selectable_value(&mut self.format.frames, frames, label(frames));
+                        }
+                    });
+            });
+            ui.small("Main buffer target · driver may use a larger size");
+        }
+        if old != self.format
+            && let Err(e) = crate::instrument_ui::write_settings("audio-format.json", &self.format)
+        {
+            self.notice = e.to_string();
+        }
+        toggled || old != self.format
+    }
+
     fn output_mode(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
-        if ui
-            .checkbox(&mut self.low_latency, "Low latency · exclusive access")
-            .on_hover_text("Turn off to hear other apps or if audio crackles.")
-            .changed()
-        {
+        if self.format_controls(ui) {
             let base = pipeline::root();
             let pref = base.join("shared-output");
             let result = if self.low_latency {
@@ -472,7 +518,7 @@ impl Studio {
             if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
                 ui.label(format!(
                     "WASAPI exclusive · {frames} frames · {:.1} ms buffer",
-                    f64::from(*frames) / 48.0
+                    f64::from(*frames) * 1000.0 / f64::from(self.format.rate)
                 ));
             }
             let mut selected = None;
@@ -503,7 +549,7 @@ impl Studio {
             {
                 ui.label(format!(
                     "WASAPI exclusive · {frames} frames · {:.1} ms buffer",
-                    f64::from(*frames) / 48.0
+                    f64::from(*frames) * 1000.0 / f64::from(self.format.rate)
                 ));
             }
             if self.second_output.is_some() {
@@ -1039,7 +1085,7 @@ impl Studio {
             if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
                 let failed = *frames;
                 self.stream = None;
-                self.low_latency = failed < 480;
+                self.low_latency = failed < self.format.rate / 100;
                 if audio::requested_output(Some(&self.device))
                     .and_then(|device| self.reopen_output(ctx, device, failed))
                     .is_ok()
@@ -1056,7 +1102,7 @@ impl Studio {
             self.state.live.main_rate.store(0, Relaxed);
             self.device = "No output connected".into();
             self.channels = 0;
-            self.audio_error = Some(error);
+            self.audio_error = Some(format!("Reconnect via Output → Windows default. {error}"));
         }
     }
 

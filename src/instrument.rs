@@ -5,7 +5,7 @@ use crossbeam_queue::ArrayQueue;
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -24,6 +24,9 @@ struct Instrument {
 }
 
 pub struct LiveDrums {
+    pub mapping: arc_swap::ArcSwap<[u8; 128]>,
+    pub pad_hits: AtomicU32,
+    pub last_pad: AtomicU32,
     builtin: Mutex<crate::kit::Kit>,
     loaded: ArcSwapOption<Instrument>,
     midi: ArrayQueue<MidiEvent>,
@@ -42,6 +45,9 @@ pub struct LiveDrums {
 impl LiveDrums {
     pub fn new() -> Self {
         Self {
+            mapping: arc_swap::ArcSwap::from_pointee(identity()),
+            pad_hits: 0.into(),
+            last_pad: 0.into(),
             builtin: Mutex::default(),
             loaded: ArcSwapOption::empty(),
             midi: ArrayQueue::new(MIDI_CAPACITY),
@@ -183,36 +189,52 @@ pub fn midi_ports() -> Result<Vec<MidiPort>> {
 pub fn connect_midi(port: &MidiPort, live: Arc<LiveDrums>) -> Result<MidiInputConnection<()>> {
     let mut input = MidiInput::new("Drumroom")?;
     input.ignore(Ignore::All);
+    let mut held = [[None; 128]; 16];
     input
         .connect(
             &port.port,
             "Drumroom drum input",
-            move |_, message, _| live.push_midi(message),
+            move |_, message, _| {
+                if let [status, note, velocity] = *message
+                    && note < 128
+                    && matches!(status >> 4, 8..=10)
+                {
+                    let output = map_note(&live, &mut held, status, note, velocity);
+                    live.push_midi(&[status, output, velocity]);
+                } else {
+                    live.push_midi(message);
+                }
+            },
             (),
         )
         .map_err(|error| anyhow::anyhow!("Open {}: {}", port.name, error.kind()))
 }
 
 pub struct DrumKit {
+    pub path: PathBuf,
+    state_file: PathBuf,
     plugin: Arc<Mutex<Plugin>>,
     editor: PluginWindow,
 }
 
 impl DrumKit {
-    pub fn open_ssd(live: &LiveDrums) -> Result<Self> {
-        let common = std::env::var_os("CommonProgramFiles")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("ProgramFiles")
-                    .map(|path| PathBuf::from(path).join("Common Files"))
-            });
-        let vst = common
-            .into_iter()
-            .map(|path| path.join("VST3"))
-            .chain(vst3_host::discovery::scan_standard_paths())
-            .map(|path| path.join("SSDSampler5.vst3"))
-            .find(|path| path.exists())
-            .context("Install Steven Slate Drums 5.5 Free to open this instrument.")?;
+    pub fn open(live: &LiveDrums, vst: &Path, root: &Path) -> Result<Self> {
+        ensure!(
+            vst.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
+                && vst.exists(),
+            "Select an installed .vst3 file or bundle."
+        );
+        let state_file = state_path(root, vst);
+        if !state_file.exists()
+            && vst
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("SSDSampler5"))
+            && root.join("ssd-kit.vststate").is_file()
+        {
+            std::fs::create_dir_all(root.join("kits"))?;
+            std::fs::copy(root.join("ssd-kit.vststate"), &state_file)?;
+        }
         let rate = live.main_rate.load(Relaxed);
         ensure!(rate > 0, "Select a main audio output first.");
         let mut host = Vst3Host::builder()
@@ -222,12 +244,12 @@ impl DrumKit {
             .output_channels(2)
             .build()?;
         let mut plugin = host.load_plugin(vst)?;
-        match std::fs::read(kit_path()) {
+        match std::fs::read(&state_file) {
             Ok(state) => plugin
                 .load_state(&state)
-                .context("Restore the saved SSD kit")?,
+                .context("Restore the saved plug-in kit")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Read the saved SSD kit"),
+            Err(error) => return Err(error).context("Read the saved plug-in kit"),
         }
         plugin.start_processing()?;
         let buffers = Mutex::new(plugin.create_bus_audio_buffers(BLOCK)?);
@@ -239,7 +261,12 @@ impl DrumKit {
             buffers,
             rate,
         })));
-        Ok(Self { plugin, editor })
+        Ok(Self {
+            plugin,
+            editor,
+            path: vst.to_owned(),
+            state_file,
+        })
     }
 
     pub fn close(&mut self, live: &LiveDrums) {
@@ -260,7 +287,7 @@ impl DrumKit {
         let mut plugin = self
             .plugin
             .lock()
-            .map_err(|_| anyhow::anyhow!("SSD kit is unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("Plug-in is unavailable"))?;
         let old_rate = plugin.sample_rate();
         if old_rate == f64::from(rate) {
             return Ok(());
@@ -274,7 +301,7 @@ impl DrumKit {
                 .reconfigure(old_rate, BLOCK)
                 .and_then(|()| plugin.start_processing());
             live.render_failed.store(restored.is_err(), Relaxed);
-            return Err(error).context("Change the SSD sample rate");
+            return Err(error).context("Change the plug-in sample rate");
         }
         let buffers = Mutex::new(plugin.create_bus_audio_buffers(BLOCK)?);
         live.clear_second();
@@ -309,9 +336,9 @@ impl DrumKit {
         let state = self
             .plugin
             .lock()
-            .map_err(|_| anyhow::anyhow!("SSD kit is unavailable"))?
+            .map_err(|_| anyhow::anyhow!("Plug-in is unavailable"))?
             .save_state()?;
-        let path = kit_path();
+        let path = &self.state_file;
         let parent = path
             .parent()
             .context("No directory for drum kit settings")?;
@@ -323,6 +350,69 @@ impl DrumKit {
     }
 }
 
-fn kit_path() -> PathBuf {
-    crate::pipeline::root().join("ssd-kit.vststate")
+fn state_path(root: &Path, path: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes());
+    root.join("kits").join(format!("{id:x}.vststate"))
+}
+
+pub fn scan() -> Vec<PathBuf> {
+    let mut dirs = vst3_host::discovery::scan_standard_paths();
+    if let Some(common) = std::env::var_os("CommonProgramFiles") {
+        dirs.push(PathBuf::from(common).join("VST3"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Programs/Common/VST3"));
+    }
+    vst3_host::discovery::scan_directories(&dirs).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub fn find_plugin(stem: &str) -> Result<PathBuf> {
+    scan()
+        .into_iter()
+        .find(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(stem)))
+        .with_context(|| format!("{stem} VST3 is missing"))
+}
+
+pub fn identity() -> [u8; 128] {
+    std::array::from_fn(|i| i as u8)
+}
+
+pub fn tdx18() -> [u8; 128] {
+    let mut map = identity();
+    for (input, output) in [
+        (35, 36),
+        (40, 38),
+        (22, 42),
+        (26, 46),
+        (50, 48),
+        (47, 45),
+        (43, 41),
+    ] {
+        map[input] = output;
+    }
+    map
+}
+
+pub fn map_note(
+    live: &LiveDrums,
+    held: &mut [[Option<u8>; 128]; 16],
+    status: u8,
+    note: u8,
+    velocity: u8,
+) -> u8 {
+    let slot = &mut held[(status & 15) as usize][note as usize];
+    let mapped = live.mapping.load()[note as usize];
+    match status >> 4 {
+        9 if velocity > 0 => {
+            live.last_pad.store(note as u32, Relaxed);
+            live.pad_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            *slot = Some(mapped);
+            mapped
+        }
+        10 => slot.unwrap_or(mapped),
+        _ => slot.take().unwrap_or(mapped),
+    }
 }

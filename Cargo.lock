@@ -969,7 +969,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "drumroom"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -988,6 +988,7 @@ dependencies = [
  "url",
  "vst3-host",
  "wasapi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3437,9 +3438,9 @@ dependencies = [
 
 [[package]]
 name = "vst3-host"
-version = "0.11.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5868c856438fec748349f6566e73e36ef8df1955d83d408d7673f131f1e983dc"
+checksum = "31c39b103ed81fb1f41fe392aedf29182f3f581a0962dd5b0f520671e4c53f14"
 dependencies = [
  "core-foundation 0.10.1",
  "crossbeam-queue",

@@ -83,14 +83,53 @@ fn render_mixed_rates_loop_seek_and_variable_blocks() {
 #[test]
 #[ignore = "requires SSD5 and a saved kit"]
 fn local_ssd() {
+    exercise_plugin("SSDSampler5");
+}
+
+#[test]
+#[ignore = "requires EZdrummer 3 and its sound library"]
+fn local_ezdrummer() {
+    exercise_plugin("EZdrummer 3");
+}
+
+fn exercise_plugin(name: &str) {
+    let root = tempfile::tempdir().unwrap();
+    if name == "SSDSampler5" {
+        std::fs::copy(
+            pipeline::root().join("ssd-kit.vststate"),
+            root.path().join("ssd-kit.vststate"),
+        )
+        .unwrap();
+    }
+    let path = instrument::find_plugin(name).unwrap();
     let live = LiveDrums::new();
     live.main_rate.store(48000, Relaxed);
-    let mut kit = DrumKit::open_ssd(&live).unwrap();
-    for rate in [48000, 44100, 48000] {
+    let mut kit = DrumKit::open(&live, &path, root.path()).unwrap();
+    if std::env::var_os("DRUMROOM_EDITOR_TEST").is_some() {
+        kit.open_editor().unwrap();
+        for _ in 0..750 {
+            pump();
+            kit.service_editor().unwrap();
+            live.render(&mut [[0.; 2]; 256], 48000, false);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    for _ in 0..500 {
+        pump();
+        live.render(&mut [[0.; 2]; 256], 48000, false);
+        std::thread::sleep(std::time::Duration::from_millis(6));
+    }
+    for rate in [48000, 44100, 96000, 48000] {
         kit.set_rate(&live, rate).unwrap();
+        for _ in 0..240 {
+            pump();
+            live.render(&mut [[0.; 2]; 256], rate, false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         for note in [36, 38, 42] {
             let mut peak = 0f32;
             for i in 0..400 {
+                pump();
                 if i % 100 == 0 {
                     live.push_midi(&[0x99, note, 100]);
                 }
@@ -109,7 +148,26 @@ fn local_ssd() {
             assert!(peak > 0.0001 && !live.render_failed.load(Relaxed));
         }
     }
+    kit.save().unwrap();
     kit.close(&live);
+    drop(kit);
+    let mut restored = DrumKit::open(&live, &path, root.path()).unwrap();
+    for _ in 0..500 {
+        pump();
+        live.render(&mut [[0.; 2]; 256], 48000, false);
+        std::thread::sleep(std::time::Duration::from_millis(6));
+    }
+    live.push_midi(&[0x99, 36, 100]);
+    live.peak.store(0, Relaxed);
+    let mut peak = 0.0_f32;
+    for _ in 0..120 {
+        live.render(&mut [[0.; 2]; 256], 48000, false);
+        peak = peak.max(f32::from_bits(live.peak.load(Relaxed)));
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    println!("Restored {name} peak {peak}");
+    assert!(peak > 0.0001);
+    restored.close(&live);
 }
 
 #[cfg(windows)]
@@ -135,6 +193,7 @@ fn local_wasapi() {
             device.name.clone(),
             t.clone(),
             bus,
+            Default::default(),
             0,
             move |e| {
                 let _ = errors.send(e);
@@ -150,4 +209,35 @@ fn local_wasapi() {
     if let Ok(error) = rx.try_recv() {
         panic!("{error}");
     }
+}
+
+fn pump() {
+    #[cfg(windows)]
+    // SAFETY: dispatch only messages dequeued on this isolated test thread.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mut msg = MSG::default();
+        for _ in 0..64 {
+            if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn pads_track_note_off_even_if_mapping_changes() {
+    let live = LiveDrums::new();
+    let mut held = [[None; 128]; 16];
+    live.mapping.store(Arc::new(instrument::tdx18()));
+    assert_eq!(instrument::map_note(&live, &mut held, 0x99, 22, 110), 42);
+    live.mapping.store(Arc::new(instrument::identity()));
+    assert_eq!(instrument::map_note(&live, &mut held, 0x91, 22, 99), 22);
+    assert_eq!(instrument::map_note(&live, &mut held, 0xa9, 22, 21), 42);
+    assert_eq!(instrument::map_note(&live, &mut held, 0x99, 22, 0), 42);
+    assert_eq!(instrument::map_note(&live, &mut held, 0x81, 22, 0), 22);
+    assert_eq!(live.pad_hits.load(Relaxed), 2);
+    assert_eq!(live.last_pad.load(Relaxed), 22);
 }

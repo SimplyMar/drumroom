@@ -6,6 +6,7 @@ use crate::{
 use eframe::egui::{self, Color32};
 use midir::MidiInputConnection;
 use std::{
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -21,6 +22,11 @@ struct NoteTest {
 pub struct DrumPanel {
     live: Arc<LiveDrums>,
     kit: Option<DrumKit>,
+    plugins: Vec<PathBuf>,
+    restore: Option<PathBuf>,
+    mapping_open: bool,
+    source: u8,
+    learn: Option<u32>,
     port: Option<(String, MidiInputConnection<()>)>,
     ports: Vec<MidiPort>,
     message: String,
@@ -29,7 +35,31 @@ pub struct DrumPanel {
 
 impl DrumPanel {
     pub fn new(live: Arc<LiveDrums>) -> Self {
+        let root = pipeline::root();
+        let mut plugins = instrument::scan();
+        let restore = std::fs::read(root.join("last-vst3.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok());
+        if let Some(path) = &restore
+            && path.exists()
+            && !plugins.contains(path)
+        {
+            plugins.push(path.clone());
+        }
+        if let Ok(bytes) = std::fs::read(root.join("pads.json"))
+            && let Ok(map) = serde_json::from_slice::<Vec<u8>>(&bytes)
+            && map.len() == 128
+            && map.iter().all(|&n| n < 128)
+        {
+            live.mapping
+                .store(Arc::new(std::array::from_fn(|i| map[i])));
+        }
         let mut panel = Self {
+            plugins,
+            restore,
+            mapping_open: false,
+            source: 36,
+            learn: None,
             live,
             kit: None,
             port: None,
@@ -144,11 +174,16 @@ impl DrumPanel {
                 ui.label("Waiting for a MIDI hit");
             }
             ui.separator();
+            if ui.button("Pad mapping · MIDI Learn").clicked() {
+                self.mapping_open = true;
+                ui.close_menu();
+            }
+            ui.separator();
             self.kit_controls(ui);
             if self.live.render_failed.load(Relaxed) {
                 ui.colored_label(
                     Color32::LIGHT_RED,
-                    "SSD stopped processing. Unload and reload the kit.",
+                    "Plug-in stopped processing. Unload and reload the kit.",
                 );
             }
             if !self.message.is_empty() {
@@ -158,48 +193,91 @@ impl DrumPanel {
     }
 
     fn kit_controls(&mut self, ui: &mut egui::Ui) {
+        let mut selected = None;
+        let current = self
+            .kit
+            .as_ref()
+            .map(|k| plugin_name(&k.path))
+            .unwrap_or_else(|| "Studio kit · Built in".into());
+        ui.strong("Sound engine");
+        egui::ComboBox::from_id_salt("vst3-choice")
+            .width(244.)
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.kit.is_none(), "Studio kit · Built in")
+                    .clicked()
+                {
+                    selected = Some(None);
+                }
+                for path in &self.plugins {
+                    if ui
+                        .selectable_label(
+                            self.kit.as_ref().is_some_and(|k| k.path == *path),
+                            plugin_name(path),
+                        )
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        selected = Some(Some(path.clone()));
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui.button("Rescan").clicked() {
+                self.plugins = instrument::scan();
+                if let Some(kit) = &self.kit
+                    && !self.plugins.contains(&kit.path)
+                {
+                    self.plugins.push(kit.path.clone());
+                }
+                self.message = format!("Found {} VST3 modules", self.plugins.len());
+            }
+            if ui.button("Browse file").clicked()
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("VST3", &["vst3"])
+                    .pick_file()
+            {
+                selected = Some(Some(p));
+            }
+            if ui
+                .button("Bundle")
+                .on_hover_text("Choose a .vst3 folder")
+                .clicked()
+                && let Some(p) = rfd::FileDialog::new().pick_folder()
+            {
+                selected = Some(Some(p));
+            }
+        });
+        if let Some(path) = selected {
+            self.switch(path, true);
+        }
         if let Some(kit) = &mut self.kit {
-            ui.label("Steven Slate Drums 5.5");
             ui.horizontal(|ui| {
                 if ui.button("Open kit editor").clicked()
-                    && let Err(error) = kit.open_editor()
+                    && let Err(e) = kit.open_editor()
                 {
-                    self.message = format!("{error:#}");
+                    self.message = format!("{e:#}");
                 }
                 if ui.button("Save kit").clicked() {
                     self.message = match kit.save() {
-                        Ok(()) => "SSD kit saved".into(),
-                        Err(error) => format!("{error:#}"),
+                        Ok(()) => "Kit saved".into(),
+                        Err(e) => format!("{e:#}"),
                     };
                 }
             });
-            if ui.button("Switch to built-in kit").clicked() {
-                self.close();
-                return;
-            }
         } else {
-            ui.strong("Studio kit · Built in");
             ui.hyperlink_to("Install SSD 5.5 Free via Slate", SLATE_GUIDE);
-            const SLATE_GUIDE: &str = "https://support.stevenslatedrums.com/hc/en-us/articles/360043323793-How-to-install-SSD5-5-Free-on-Windows-using-the-Slate-Audio-Center";
-            if ui.button("Load SSD 5.5 Free").clicked() {
-                match DrumKit::open_ssd(&self.live) {
-                    Ok(mut kit) => {
-                        self.message = match kit.open_editor() {
-                            Ok(()) => "Choose a kit in the SSD editor, then save it here.".into(),
-                            Err(error) => format!("SSD loaded. Editor: {error:#}"),
-                        };
-                        self.kit = Some(kit);
-                        ui.close_menu();
-                    }
-                    Err(error) => self.message = format!("{error:#}"),
-                }
-            }
         }
         ui.separator();
+        let ready = self.live.main_rate.load(Relaxed) > 0;
+        if !ready {
+            ui.label("Choose a device in Output to test the kit.");
+        }
         ui.horizontal(|ui| {
             for (label, note) in [("Kick", 36), ("Snare", 38), ("Hi-hat", 42)] {
                 if ui
-                    .add_enabled(self.test.is_none(), egui::Button::new(label))
+                    .add_enabled(ready && self.test.is_none(), egui::Button::new(label))
                     .on_hover_text(format!("Send a synthetic MIDI note for {label}"))
                     .clicked()
                 {
@@ -219,7 +297,11 @@ impl DrumPanel {
         });
         let mut db = audio::db(f32::from_bits(self.live.gain.load(Relaxed))).max(-60.0);
         if ui
-            .add(egui::Slider::new(&mut db, -60.0..=6.0).suffix(" dB"))
+            .add(
+                egui::Slider::new(&mut db, -60.0..=30.0)
+                    .text("Kit")
+                    .suffix(" dB"),
+            )
             .changed()
         {
             let gain = if db <= -60.0 {
@@ -228,6 +310,9 @@ impl DrumPanel {
                 10.0_f32.powf(db / 20.0)
             };
             self.live.gain.store(gain.to_bits(), Relaxed);
+        }
+        if db > 6.0 {
+            ui.colored_label(Color32::YELLOW, "High gain · lower your monitor volume");
         }
         ui.horizontal(|ui| {
             for (label, value) in [
@@ -246,10 +331,20 @@ impl DrumPanel {
         });
     }
     pub fn tick(&mut self, ctx: &egui::Context) {
+        if self.live.main_rate.load(Relaxed) > 0
+            && let Some(path) = self.restore.take()
+        {
+            if pipeline::root().join("loading-vst3").exists() {
+                self.message = "Last plug-in did not close cleanly. Select it to retry.".into();
+            } else {
+                self.switch(Some(path), false);
+            }
+        }
+        self.mapping_window(ctx);
         if let Some(kit) = &mut self.kit {
             match kit.service_editor() {
                 Ok(true) => ctx.request_repaint_after(Duration::from_millis(35)),
-                Err(error) => self.message = format!("SSD editor: {error:#}"),
+                Err(error) => self.message = format!("Plug-in editor: {error:#}"),
                 Ok(false) => {}
             }
         }
@@ -277,10 +372,197 @@ impl DrumPanel {
     }
 
     pub fn close(&mut self) {
+        if let Some(kit) = &self.kit {
+            let _ = kit.save();
+        }
+        self.unload();
+    }
+    fn unload(&mut self) {
         if let Some(mut kit) = self.kit.take() {
             kit.close(&self.live);
+            drop(kit);
+            let _ = std::fs::remove_file(pipeline::root().join("loading-vst3"));
             self.test = None;
             self.message.clear();
+        }
+    }
+}
+
+const SLATE_GUIDE: &str = "https://support.stevenslatedrums.com/hc/en-us/articles/360043323793-How-to-install-SSD5-5-Free-on-Windows-using-the-Slate-Audio-Center";
+fn plugin_name(path: &Path) -> String {
+    match path.file_stem().and_then(|s| s.to_str()).unwrap_or("VST3") {
+        "SSDSampler5" => "Steven Slate Drums 5".into(),
+        name => name.to_owned(),
+    }
+}
+
+pub(crate) fn write_settings(name: &str, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    let root = pipeline::root();
+    std::fs::create_dir_all(&root)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+    serde_json::to_writer(&mut tmp, value)?;
+    tmp.persist(root.join(name))?;
+    Ok(())
+}
+
+impl DrumPanel {
+    fn switch(&mut self, path: Option<PathBuf>, editor: bool) {
+        self.restore = None;
+        if self.kit.as_ref().map(|k| &k.path) == path.as_ref() && self.kit.is_some() {
+            return;
+        }
+        if let Some(kit) = &self.kit
+            && let Err(e) = kit.save()
+        {
+            self.message = format!("Could not save current kit: {e}");
+            return;
+        }
+        self.unload();
+        self.message.clear();
+        let root = pipeline::root();
+        if let Some(path) = &path {
+            if let Err(e) = write_settings("loading-vst3", path) {
+                self.message = e.to_string();
+                return;
+            }
+            match DrumKit::open(&self.live, path, &root) {
+                Ok(mut kit) => {
+                    if !self.plugins.contains(path) {
+                        self.plugins.push(path.clone());
+                    }
+                    if editor && let Err(e) = kit.open_editor() {
+                        self.message = format!("Editor: {e:#}");
+                    }
+                    self.kit = Some(kit);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(root.join("loading-vst3"));
+                    self.message = format!("{}: {e:#}", plugin_name(path));
+                    return;
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(root.join("loading-vst3"));
+        }
+        if let Err(e) = write_settings("last-vst3.json", &path) {
+            self.message = format!("Could not remember kit: {e}");
+        }
+    }
+}
+
+impl DrumPanel {
+    fn mapping_window(&mut self, ctx: &egui::Context) {
+        if !self.mapping_open {
+            return;
+        }
+        let hits = self
+            .live
+            .pad_hits
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(start) = self.learn {
+            if hits != start {
+                self.source = self.live.last_pad.load(Relaxed) as u8;
+                self.learn = None;
+            }
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
+        let mut map = **self.live.mapping.load();
+        let before = map;
+        let mut open = true;
+        egui::Window::new("Pad mapping")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Pick an input or use Learn, then strike one physical pad.");
+                ui.horizontal(|ui| {
+                    ui.label("Input note");
+                    ui.add(egui::DragValue::new(&mut self.source).range(0..=127));
+                    if ui
+                        .button(if self.learn.is_some() {
+                            "Waiting · Cancel"
+                        } else {
+                            "Learn"
+                        })
+                        .clicked()
+                    {
+                        self.learn = if self.learn.is_some() {
+                            None
+                        } else {
+                            Some(hits)
+                        };
+                    }
+                });
+                let target = &mut map[self.source as usize];
+                ui.horizontal(|ui| {
+                    ui.label("Send note");
+                    ui.add(egui::DragValue::new(target).range(0..=127));
+                    if ui.button("Reset pad").clicked() {
+                        *target = self.source;
+                    }
+                });
+                egui::Grid::new("pad-map").num_columns(3).show(ui, |ui| {
+                    for (i, (label, n)) in [
+                        ("Kick", 36),
+                        ("Snare", 38),
+                        ("Rim", 37),
+                        ("Closed hat", 42),
+                        ("Open hat", 46),
+                        ("Pedal", 44),
+                        ("Tom 1", 48),
+                        ("Tom 2", 45),
+                        ("Floor", 41),
+                        ("Crash 1", 49),
+                        ("Crash 2", 57),
+                        ("Ride", 51),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if ui
+                            .selectable_label(*target == n, format!("{label} · {n}"))
+                            .clicked()
+                        {
+                            *target = n;
+                        }
+                        if i % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("DDRUM / TDX-18")
+                        .on_hover_text("GM starting layout. Use Learn to match your module.")
+                        .clicked()
+                    {
+                        map = instrument::tdx18();
+                    }
+                    if ui.button("Reset all").clicked() {
+                        map = instrument::identity();
+                    }
+                });
+                let changes = map
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, n)| *i != **n as usize)
+                    .map(|(i, n)| format!("{i} → {n}"))
+                    .collect::<Vec<_>>();
+                ui.label(if changes.is_empty() {
+                    "All notes pass through".into()
+                } else {
+                    changes.join("   ")
+                });
+            });
+        self.mapping_open = open;
+        if !open {
+            self.learn = None;
+        }
+        if map != before {
+            self.live.mapping.store(Arc::new(map));
+            if let Err(e) = write_settings("pads.json", &map.as_slice()) {
+                self.message = e.to_string();
+            }
         }
     }
 }
