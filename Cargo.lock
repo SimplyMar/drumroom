@@ -978,6 +978,7 @@ dependencies = [
  "crossbeam-queue",
  "eframe",
  "hound",
+ "maolan-asio",
  "midir",
  "regex",
  "rfd",
@@ -1886,6 +1887,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "maolan-asio"
+version = "0.0.1"
+dependencies = [
+ "windows 0.62.2",
 ]
 
 [[package]]

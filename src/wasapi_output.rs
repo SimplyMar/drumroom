@@ -27,7 +27,7 @@ impl Default for Format {
 
 impl Format {
     pub const RATES: [u32; 3] = [44100, 48000, 96000];
-    pub const BUFFERS: [u32; 7] = [0, 64, 128, 192, 256, 512, 1024];
+    pub const BUFFERS: [u32; 8] = [0, 64, 96, 128, 192, 256, 512, 1024];
 
     pub fn load() -> Self {
         std::fs::read(crate::pipeline::root().join("audio-format.json"))

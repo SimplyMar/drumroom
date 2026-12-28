@@ -1,0 +1,1 @@
+Based on the BSD-2-Clause maolan-asio 0.0.1 crate. The local stream module retains the callback table until buffer disposal for drivers that keep its address, exposes driver latency after startup and uses atomics for notifications outside the audio thread. See LICENSE.

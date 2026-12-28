@@ -373,3 +373,158 @@ fn legacy_pad_migration_preserves_custom_notes() {
     map[63] = 130;
     assert!(load(&map).is_none());
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opens local ASIO4ALL and SSDSampler5 with silent output"]
+fn asio_vst() {
+    use crate::asio_output::{Asio, Stats};
+    use std::time::{Duration, Instant};
+    let frames = std::env::var("ASIO_FRAMES")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(64u32);
+    let seconds = std::env::var("ASIO_SECONDS")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(60u64);
+    assert!((1..=180).contains(&seconds) && (64..=1024).contains(&frames));
+    let format = wasapi_output::Format {
+        rate: 48000,
+        frames,
+    };
+    let t = Arc::new(Transport::new());
+    t.live.main_rate.store(format.rate, Relaxed);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = instrument::find_plugin("SSDSampler5").unwrap();
+    let root = pipeline::root();
+    std::fs::create_dir(tmp.path().join("kits")).unwrap();
+    if let Ok(files) = std::fs::read_dir(root.join("kits")) {
+        for entry in files.flatten() {
+            if entry.path().extension().is_some_and(|x| x == "vststate") {
+                std::fs::copy(
+                    entry.path(),
+                    tmp.path().join("kits").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+    }
+    if root.join("ssd-kit.vststate").is_file() {
+        std::fs::copy(
+            root.join("ssd-kit.vststate"),
+            tmp.path().join("ssd-kit.vststate"),
+        )
+        .unwrap();
+    }
+    let mut kit = DrumKit::open(&t.live, &path, tmp.path()).unwrap();
+    eprintln!(
+        "VST={} latency_samples={}",
+        path.display(),
+        kit.latency_samples()
+    );
+    let stats = Arc::new(Stats {
+        samples: Some(crossbeam_queue::ArrayQueue::new(150000)),
+        ..Default::default()
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stream = Asio::open(
+        "ASIO4ALL v2".into(),
+        format,
+        t.clone(),
+        move |e| {
+            let _ = tx.send(e);
+        },
+        stats.clone(),
+    )
+    .unwrap();
+    assert_eq!(stream.frames, frames);
+    eprintln!(
+        "48kHz frames={} output_samples={}",
+        frames,
+        stats.latency.load(Relaxed)
+    );
+    let q = stats.samples.as_ref().unwrap();
+    let warm = Instant::now();
+    while warm.elapsed().as_secs() < 6 {
+        pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while q.pop().is_some() {}
+    let base = stats.overload.load(Relaxed);
+    let start = Instant::now();
+    let mut tick = 0;
+    let mut last = vec![];
+    while start.elapsed().as_secs() < seconds {
+        pump();
+        if let Ok(err) = rx.try_recv() {
+            panic!("{err}")
+        }
+        if start.elapsed().as_millis() >= tick * 100 {
+            for note in last.drain(..) {
+                t.live.push_midi(&[0x89, note, 0]);
+            }
+            let mut hit = |n| {
+                t.live.push_midi(&[0x99, n, 105]);
+                last.push(n);
+            };
+            hit(if tick % 16 == 0 { 49 } else { 42 });
+            if tick % 4 == 0 || tick % 8 == 3 {
+                hit(36);
+            }
+            if tick % 4 == 2 {
+                hit(38);
+            }
+            if tick % 32 >= 28 {
+                hit([48, 45, 43, 38][tick as usize % 4]);
+            }
+            tick += 1;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(stream);
+    let data: Vec<_> = std::iter::from_fn(|| q.pop()).collect();
+    let mut gaps: Vec<_> = data
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).as_nanos() as u64)
+        .collect();
+    let mut costs: Vec<_> = data.iter().map(|x| x.1).collect();
+    let budget = frames as u64 * 1_000_000_000 / 48000;
+    let active = data.iter().filter(|x| x.2 > 0.00001).count();
+    eprintln!(
+        "seconds={seconds} callbacks={} hits={} active={} peak={} overload/resync={} failed={}",
+        data.len(),
+        t.live.input_hits.load(Relaxed),
+        active,
+        data.iter().map(|x| x.2).fold(0f32, f32::max),
+        stats.overload.load(Relaxed) - base,
+        t.live.render_failed.load(Relaxed)
+    );
+    for (label, v) in [("interval", &mut gaps), ("render", &mut costs)] {
+        v.sort_unstable();
+        eprintln!(
+            "{label} us p99={} p999={} max={} >budget={} >=2x={}",
+            v[v.len() * 99 / 100] / 1000,
+            v[v.len() * 999 / 1000] / 1000,
+            v.last().unwrap() / 1000,
+            v.iter().filter(|x| **x > budget).count(),
+            v.iter().filter(|x| **x >= 2 * budget).count()
+        );
+    }
+    assert!(!t.live.render_failed.load(Relaxed));
+    assert!(active > data.len() / 2, "VST silent");
+    assert!(
+        data.len()
+            .abs_diff((seconds * 48000 / frames as u64) as usize)
+            < 10,
+        "Unexpected callback count"
+    );
+    assert_eq!(
+        stats.overload.load(Relaxed),
+        base,
+        "Driver reported an overload or resync"
+    );
+    assert!(costs.last().unwrap() <= &budget, "Render deadline missed");
+    assert!(*gaps.last().unwrap() < budget * 2, "Long callback gap");
+    kit.close(&t.live);
+}

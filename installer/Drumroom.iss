@@ -40,6 +40,7 @@ Name: "runtime"; Description: "Download the local AI and media tools (internet r
 
 [Files]
 Source: "{#BuildDir}\drumroom.exe"; DestDir: "{app}"; DestName: "Drumroom.exe"; Flags: ignoreversion
+Source: "..\vendor\maolan-asio\LICENSE"; DestDir: "{app}"; DestName: "maolan-asio-LICENSE.txt"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\setup-worker.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\worker\worker.py"; DestDir: "{app}\worker"; Flags: ignoreversion
