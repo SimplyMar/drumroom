@@ -78,28 +78,34 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  Details: AnsiString;
+  FailureFile, Reason, LogFile: String;
 begin
   if (CurStep <> ssPostInstall) or not WizardIsComponentSelected('runtime') then
     Exit;
 
   WizardForm.StatusLabel.Caption := 'Downloading and preparing the local AI runtime...';
-  while True do
+  FailureFile := ExpandConstant('{tmp}\ai-error.txt');
+  LogFile := ExpandConstant('{localappdata}\Drumroom\runtime-setup.log');
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{app}\installer\install-runtime.ps1') + '" -FailureFile "' + FailureFile + '"',
+    ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
   begin
-    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -ExecutionPolicy Bypass -File "' +
-      ExpandConstant('{app}\installer\install-runtime.ps1') + '"',
-      ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
-      if ResultCode = 0 then
-        Exit;
-    if WizardSilent then
-    begin
-      RuntimeFailed := True;
-      Log('Local AI setup failed. See runtime-setup.log in the application data folder.');
+    if ResultCode = 0 then
       Exit;
-    end;
-    if MsgBox('Local AI setup did not finish. Retry now, or use "Set up or repair local AI" from Start later.' +
-      ' Log: ' + ExpandConstant('{localappdata}\Drumroom\runtime-setup.log'),
-      mbError, MB_RETRYCANCEL) <> IDRETRY then
-      Exit;
-  end;
+    Reason := 'PowerShell exited with code ' + IntToStr(ResultCode) + '.';
+    if LoadStringFromFile(FailureFile, Details) then
+      Reason := Copy(UTF8Decode(Details), 1, 450);
+  end
+  else
+    Reason := 'Cannot start Windows PowerShell. ' + SysErrorMessage(ResultCode);
+
+  Log('Local AI setup failed. ' + Reason);
+  RuntimeFailed := WizardSilent;
+  if not WizardSilent then
+    MsgBox('Drumroom is installed. Local AI setup did not finish.' + #13#10#13#10 +
+      Reason + #13#10#13#10 +
+      'You can play drums and saved sessions now. To resume AI setup, open Start > Drumroom > Set up or repair local AI.' + #13#10#13#10 +
+      'Setup log: ' + LogFile, mbInformation, MB_OK);
 end;

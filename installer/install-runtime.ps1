@@ -1,4 +1,4 @@
-param([switch]$Interactive)
+param([switch]$Interactive, [switch]$CpuOnly, [string]$FailureFile)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -8,7 +8,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $tools = Join-Path $root 'tools'
 $logs = Join-Path $env:LOCALAPPDATA 'Drumroom'
 New-Item -ItemType Directory -Force -Path $tools, $logs | Out-Null
-Start-Transcript -Path (Join-Path $logs 'runtime-setup.log') | Out-Null
+Start-Transcript -Path (Join-Path $logs 'runtime-setup.log') -Append | Out-Null
 
 $staging = Join-Path ([IO.Path]::GetTempPath()) ('drumroom-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $staging | Out-Null
@@ -24,7 +24,19 @@ function Install-Tool {
     $name = [IO.Path]::GetFileName(([Uri]$Url).AbsolutePath)
     $download = Join-Path $staging $name
     Write-Host "Downloading $name"
-    Invoke-WebRequest -Uri $Url -UseBasicParsing -OutFile $download
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri $Url -UseBasicParsing -OutFile $download -TimeoutSec 300
+            break
+        } catch {
+            $status = [int]$_.Exception.Response.StatusCode
+            if ($attempt -eq 2 -or ($status -ge 400 -and $status -lt 500 -and $status -notin 408,429)) {
+                throw "Download of $name failed. $($_.Exception.Message)"
+            }
+            Write-Host "Download interrupted. Retrying $name once."
+            Start-Sleep -Seconds 3
+        }
+    }
     $stream = [IO.File]::OpenRead($download)
     $hasher = [Security.Cryptography.SHA256]::Create()
     try {
@@ -64,6 +76,12 @@ try {
     Install-Tool 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe' 'ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5' @('yt-dlp.exe')
     Install-Tool 'https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg' '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8' @('python\python.exe') -PythonPackage
 
+    $env:UV_HTTP_TIMEOUT = '180'
+    $env:UV_HTTP_RETRIES = '2'
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONIOENCODING = 'utf-8'
+    $env:PYTHONHOME = $null
+    $env:PYTHONPATH = $null
     $env:Path = "$tools;$env:Path"
     $env:HF_HUB_ETAG_TIMEOUT = '30'
     $env:HF_HUB_DOWNLOAD_TIMEOUT = '60'
@@ -71,11 +89,15 @@ try {
     $uv = Join-Path $tools 'uv.exe'
     $python = Join-Path $tools 'python\python.exe'
     $wheel = Join-Path $PSScriptRoot 'madmom-0.16.1-cp312-cp312-win_amd64.whl'
-    & (Join-Path $root 'setup-worker.ps1') -Uv $uv -MadmomWheel $wheel -PythonVersion $python
+    & (Join-Path $root 'setup-worker.ps1') -Uv $uv -MadmomWheel $wheel -PythonVersion $python -CpuOnly:$CpuOnly
     Write-Host 'Local AI setup finished.'
 } catch {
-    Write-Host $_ -ForegroundColor Red
     $exitCode = 1
+    $reason = $_.Exception.Message
+    Write-Host $reason -ForegroundColor Red
+    if ($FailureFile) {
+        [IO.File]::WriteAllText($FailureFile, $reason, [Text.UTF8Encoding]::new($false))
+    }
 } finally {
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     Stop-Transcript | Out-Null
