@@ -13,6 +13,7 @@ struct Voice {
     noise: f32,
     pan: f32,
     open_hat: bool,
+    note: u8,
 }
 
 #[derive(Default)]
@@ -31,7 +32,8 @@ impl Kit {
         let (hz, drop, seconds, noise, pan) = match note {
             35 | 36 => (51., 135., 0.085, 0.015, 0.),
             37 => (820., 60., 0.023, 0.18, -0.1),
-            38..=40 => (184., 95., 0.065, 0.60, -0.08),
+            40 => (326., 163., 0.046, 0.39, -0.1),
+            38 | 39 => (184., 95., 0.065, 0.60, -0.08),
             41 | 43 => (94., 53., 0.14, 0.06, 0.36),
             45 | 47 => (128., 62., 0.115, 0.07, 0.1),
             48 | 50 => (166., 74., 0.105, 0.07, -0.24),
@@ -64,7 +66,16 @@ impl Kit {
             noise,
             pan,
             open_hat: note == 46,
+            note,
         };
+    }
+
+    pub fn choke(&mut self, note: u8, rate: u32) {
+        for voice in &mut self.voices {
+            if matches!((note, voice.note), (49, 49) | (51 | 53 | 59, 51 | 53 | 59)) {
+                voice.decay = (-600. / rate.max(1) as f32).exp();
+            }
+        }
     }
 
     pub fn mix(&mut self, out: &mut [Frame], gain: f32) {

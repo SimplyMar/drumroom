@@ -47,12 +47,9 @@ impl DrumPanel {
             plugins.push(path.clone());
         }
         if let Ok(bytes) = std::fs::read(root.join("pads.json"))
-            && let Ok(map) = serde_json::from_slice::<Vec<u8>>(&bytes)
-            && map.len() == 128
-            && map.iter().all(|&n| n < 128)
+            && let Some(map) = instrument::load_map(&bytes)
         {
-            live.mapping
-                .store(Arc::new(std::array::from_fn(|i| map[i])));
+            live.mapping.store(Arc::new(map));
         }
         let mut panel = Self {
             plugins,
@@ -494,8 +491,16 @@ impl DrumPanel {
                 });
                 let target = &mut map[self.source as usize];
                 ui.horizontal(|ui| {
-                    ui.label("Send note");
-                    ui.add(egui::DragValue::new(target).range(0..=127));
+                    if *target <= 127 {
+                        ui.label("Send note");
+                        ui.add(egui::DragValue::new(target).range(0..=127));
+                    } else {
+                        ui.label(if *target == instrument::CHOKE_LEFT {
+                            "Choke left crash"
+                        } else {
+                            "Choke ride"
+                        });
+                    }
                     if ui.button("Reset pad").clicked() {
                         *target = self.source;
                     }
@@ -503,17 +508,20 @@ impl DrumPanel {
                 egui::Grid::new("pad-map").num_columns(3).show(ui, |ui| {
                     for (i, (label, n)) in [
                         ("Kick", 36),
-                        ("Snare", 38),
-                        ("Rim", 37),
+                        ("Snare head", 38),
+                        ("Rimshot", 40),
                         ("Closed hat", 42),
                         ("Open hat", 46),
                         ("Pedal", 44),
                         ("Tom 1", 48),
                         ("Tom 2", 45),
                         ("Floor", 41),
-                        ("Crash 1", 49),
+                        ("Left crash", 49),
                         ("Crash 2", 57),
                         ("Ride", 51),
+                        ("Sidestick", 37),
+                        ("Ride bell", 53),
+                        ("Ride edge", 59),
                     ]
                     .into_iter()
                     .enumerate()
@@ -529,6 +537,30 @@ impl DrumPanel {
                         }
                     }
                 });
+                ui.separator();
+                ui.strong("Cymbal choke");
+                ui.label("Aftertouch works automatically. For a separate choke note,");
+                ui.label("learn that input and choose its action below.");
+                ui.horizontal(|ui| {
+                    for (label, action) in [
+                        ("Choke left crash", instrument::CHOKE_LEFT),
+                        ("Choke ride", instrument::CHOKE_RIDE),
+                    ] {
+                        if ui.selectable_label(*target == action, label).clicked() {
+                            *target = action;
+                        }
+                    }
+                });
+                let last = self.live.last_choke.load(Relaxed);
+                if last != 0 {
+                    ui.small(format!(
+                        "Last choke · {} ({last})",
+                        if last == 49 { "Left crash" } else { "Ride" }
+                    ));
+                }
+                if self.port.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
@@ -546,7 +578,11 @@ impl DrumPanel {
                     .iter()
                     .enumerate()
                     .filter(|(i, n)| *i != **n as usize)
-                    .map(|(i, n)| format!("{i} → {n}"))
+                    .map(|(i, n)| match *n {
+                        instrument::CHOKE_LEFT => format!("{i} → choke left"),
+                        instrument::CHOKE_RIDE => format!("{i} → choke ride"),
+                        _ => format!("{i} → {n}"),
+                    })
                     .collect::<Vec<_>>();
                 ui.label(if changes.is_empty() {
                     "All notes pass through".into()
@@ -560,7 +596,9 @@ impl DrumPanel {
         }
         if map != before {
             self.live.mapping.store(Arc::new(map));
-            if let Err(e) = write_settings("pads.json", &map.as_slice()) {
+            if let Err(e) =
+                write_settings("pads.json", &serde_json::json!({"targets":map.as_slice()}))
+            {
                 self.message = e.to_string();
             }
         }

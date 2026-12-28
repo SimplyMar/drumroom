@@ -4,7 +4,7 @@ Drumroom is a Windows practice studio for drummers. Prepare a drumless backing t
 
 ## Install on Windows x64
 
-[Download Drumroom Setup](https://github.com/SimplyMar/drumroom/releases/download/drumroom-v0.4.0/Drumroom-Setup-0.4.0-win-x64.exe). Run the single installer under your Windows account. Full setup downloads several GB of AI models, Python packages and media tools. Keep the setup window open until it finishes. An NVIDIA GPU speeds up analysis. Without CUDA the worker uses the CPU. To resume interrupted downloads, run **Drumroom → Set up or repair local AI** from Start.
+[Download Drumroom Setup](https://github.com/SimplyMar/drumroom/releases/download/drumroom-v0.4.1/Drumroom-Setup-0.4.1-win-x64.exe). Run the single installer under your Windows account. Full setup downloads several GB of AI models, Python packages and media tools. Keep the setup window open until it finishes. An NVIDIA GPU speeds up analysis. Without CUDA the worker uses the CPU. To resume interrupted downloads, run **Drumroom → Set up or repair local AI** from Start.
 
 Choose **Offline kit and saved sessions** to play immediately without downloading the AI runtime. Open **Drums** and try Kick, Snare and Hi-hat, or choose a MIDI input. The built-in electronic kit supports 22 General MIDI percussion notes, velocity and open hi-hat choking. SSD samples are separate.
 
@@ -34,6 +34,12 @@ cargo build --release --locked
 3. Click **Save kit** to save immediately. Drumroom also saves when changing instruments or exiting normally. Each module path has its own state. At startup Drumroom restores the last selected instrument once audio is available. After an unclean shutdown, select the instrument manually.
 4. Connect the drum module via USB, choose **Drums → Refresh MIDI** and select the input. Try **Kick**, **Snare** or **Hi-hat** to check the instrument independently of the hardware. The live kit slider ranges from mute at −60 dB to +30 dB and starts near −6 dB.
 5. In **Drums → Pad mapping · MIDI Learn**, choose the **DDRUM / TDX-18** starting layout or **Reset all** for direct input. Press **Learn**, hit a pad, then choose its destination or enter any note from 0 to 127. Repeat for each articulation. Changes are saved automatically across instruments. Use Learn to match the notes your module actually sends.
+
+### Dual-zone snare and cymbal choke
+
+Open **Drums → Pad mapping · MIDI Learn**. Learn the snare head and select **Snare head (38)**. Learn the rim separately and select **Rimshot (40)** or **Sidestick (37)**. Your module must transmit separate notes for the two zones. The built-in sounds are distinct. Plug-in articulations follow the active kit map.
+
+Map the left crash to 49 and ride to 51. Squeezing a pad that sends polyphonic aftertouch targets that note. Channel aftertouch targets the most recent cymbal on its channel. If a module sends a separate note for the squeeze, learn that input and assign **Choke left crash** or **Choke ride**. Keep the strike assigned to its normal note. **Last choke** shows the most recent target. Ordinary note releases do not choke cymbals.
 
 The host runs one instrument at a time in the Drumroom process and mixes its active audio outputs to stereo. Scanning lists modules without executing them. Effects, 32-bit modules and some multi-instrument bundles may appear but may not work as drum instruments. Third-party plug-ins, sample libraries and licenses are supplied separately.
 

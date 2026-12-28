@@ -241,3 +241,135 @@ fn pads_track_note_off_even_if_mapping_changes() {
     assert_eq!(live.pad_hits.load(Relaxed), 2);
     assert_eq!(live.last_pad.load(Relaxed), 22);
 }
+
+#[test]
+#[ignore = "uses installed VST3 kits, renders to memory only"]
+fn local_articulations() {
+    for name in ["SSDSampler5", "EZdrummer 3"] {
+        let root = tempfile::tempdir().unwrap();
+        if name == "SSDSampler5" {
+            std::fs::copy(
+                pipeline::root().join("ssd-kit.vststate"),
+                root.path().join("ssd-kit.vststate"),
+            )
+            .unwrap();
+        }
+        let live = LiveDrums::new();
+        live.main_rate.store(48000, Relaxed);
+        let mut kit =
+            DrumKit::open(&live, &instrument::find_plugin(name).unwrap(), root.path()).unwrap();
+        let mut block = [[0.; 2]; 256];
+        for _ in 0..600 {
+            pump();
+            live.render(&mut block, 48000, false);
+            std::thread::sleep(std::time::Duration::from_millis(6));
+        }
+        let mut router = instrument::PadRouter::default();
+        let mut map = instrument::tdx18();
+        map[70] = instrument::CHOKE_LEFT;
+        map[71] = instrument::CHOKE_RIDE;
+        live.mapping.store(Arc::new(map));
+        for note in [38, 40, 37, 49, 51] {
+            let mut levels = Vec::new();
+            for mode in 0..if note >= 49 { 4 } else { 1 } {
+                router.receive(&live, &[0x99, note, 110]);
+                let mut early = 0.0;
+                let mut tail = 0.0;
+                for i in 0..550 {
+                    if i == 12 {
+                        router.receive(&live, &[0x89, note, 0]);
+                    }
+                    if mode == 1 && i == 40 {
+                        router.receive(&live, &[0xa9, note, 127]);
+                    }
+                    if mode == 1 && i == 100 {
+                        router.receive(&live, &[0xa9, note, 0]);
+                    }
+                    if mode == 2 && i == 40 {
+                        router.receive(&live, &[0xd9, 127]);
+                    }
+                    if mode == 2 && i == 100 {
+                        router.receive(&live, &[0xd9, 0]);
+                    }
+                    let squeeze = if note == 49 { 70 } else { 71 };
+                    if mode == 3 && i == 40 {
+                        router.receive(&live, &[0x99, squeeze, 100]);
+                    }
+                    if mode == 3 && i == 100 {
+                        router.receive(&live, &[0x89, squeeze, 64]);
+                    }
+                    live.render(&mut block, 48000, false);
+                    let energy = block.iter().flatten().map(|v| v * v).sum::<f32>();
+                    if i < 32 {
+                        early += energy;
+                    }
+                    if (90..180).contains(&i) {
+                        tail += energy;
+                    }
+                    if i % 8 == 0 {
+                        pump();
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                levels.push((early, tail));
+            }
+            println!("{name} note {note} attack/tail energy {levels:?}");
+            assert!(levels.iter().all(|(attack, _)| *attack > 0.001));
+            for &(attack, tail) in &levels[1..] {
+                assert!(
+                    tail / attack < 0.3 * levels[0].1 / levels[0].0,
+                    "No distinct choke on {name} {note}"
+                );
+            }
+        }
+        kit.close(&live);
+    }
+}
+
+#[test]
+fn builtin_choke_is_selective_and_snare_zones_differ() {
+    let render = |note: u8, choke: u8| {
+        let live = LiveDrums::new();
+        live.mapping.store(Arc::new(instrument::tdx18()));
+        let mut router = instrument::PadRouter::default();
+        let mut frames = [[0.; 2]; 256];
+        router.receive(&live, &[0x99, note, 100]);
+        live.render(&mut frames, 48000, false);
+        router.receive(&live, &[0x89, note, 64]);
+        if choke != 0 {
+            router.receive(&live, &[0xa9, choke, 127]);
+        }
+        for _ in 0..6 {
+            live.render(&mut frames, 48000, false);
+        }
+        frames
+    };
+    for (note, other) in [(49, 51), (51, 49), (57, 49)] {
+        let baseline = render(note, 0);
+        assert!(baseline.iter().flatten().any(|v| v.abs() > 0.01));
+        assert_eq!(baseline, render(note, other));
+        if note != 57 {
+            assert_eq!(render(note, note), [[0.; 2]; 256]);
+        }
+    }
+    for (a, b) in [(38, 40), (37, 40), (37, 38)] {
+        assert_ne!(render(a, 0), render(b, 0));
+    }
+}
+
+#[test]
+fn legacy_pad_migration_preserves_custom_notes() {
+    let mut map = instrument::tdx18();
+    map[40] = 38;
+    let load = |m: &[u8]| instrument::load_map(&serde_json::to_vec(m).unwrap());
+    assert_eq!(load(&map).unwrap()[40], 40);
+    let current = serde_json::json!({"targets":map.as_slice()});
+    assert_eq!(
+        instrument::load_map(&serde_json::to_vec(&current).unwrap()),
+        Some(map)
+    );
+    map[62] = instrument::CHOKE_LEFT;
+    assert_eq!(load(&map), Some(map));
+    map[63] = 130;
+    assert!(load(&map).is_none());
+}

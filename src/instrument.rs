@@ -25,6 +25,7 @@ struct Instrument {
 
 pub struct LiveDrums {
     pub mapping: arc_swap::ArcSwap<[u8; 128]>,
+    pub last_choke: AtomicU32,
     pub pad_hits: AtomicU32,
     pub last_pad: AtomicU32,
     builtin: Mutex<crate::kit::Kit>,
@@ -46,6 +47,7 @@ impl LiveDrums {
     pub fn new() -> Self {
         Self {
             mapping: arc_swap::ArcSwap::from_pointee(identity()),
+            last_choke: 0.into(),
             pad_hits: 0.into(),
             last_pad: 0.into(),
             builtin: Mutex::default(),
@@ -75,6 +77,12 @@ impl LiveDrums {
                 .store((u32::from(note) << 8) | u32::from(velocity), Relaxed);
             self.input_hits.fetch_add(1, Relaxed);
         }
+        if let MidiEvent::PolyAftertouch { note, pressure, .. } = event
+            && pressure > 0
+            && matches!(note, 49 | 51 | 53 | 59)
+        {
+            self.last_choke.store(note.into(), Relaxed);
+        }
         let _ = self.midi.force_push(event);
     }
 
@@ -85,8 +93,12 @@ impl LiveDrums {
         if loaded.is_none() {
             if let Ok(mut kit) = self.builtin.try_lock() {
                 for event in std::iter::from_fn(|| self.midi.pop()).take(MIDI_CAPACITY) {
-                    if let MidiEvent::NoteOn { note, velocity, .. } = event {
-                        kit.hit(note, velocity, rate);
+                    match event {
+                        MidiEvent::NoteOn { note, velocity, .. } => kit.hit(note, velocity, rate),
+                        MidiEvent::PolyAftertouch { note, pressure, .. } if pressure > 0 => {
+                            kit.choke(note, rate)
+                        }
+                        _ => {}
                     }
                 }
                 let gain = if solo || self.muted.load(Relaxed) {
@@ -189,22 +201,12 @@ pub fn midi_ports() -> Result<Vec<MidiPort>> {
 pub fn connect_midi(port: &MidiPort, live: Arc<LiveDrums>) -> Result<MidiInputConnection<()>> {
     let mut input = MidiInput::new("Drumroom")?;
     input.ignore(Ignore::All);
-    let mut held = [[None; 128]; 16];
+    let mut router = PadRouter::default();
     input
         .connect(
             &port.port,
             "Drumroom drum input",
-            move |_, message, _| {
-                if let [status, note, velocity] = *message
-                    && note < 128
-                    && matches!(status >> 4, 8..=10)
-                {
-                    let output = map_note(&live, &mut held, status, note, velocity);
-                    live.push_midi(&[status, output, velocity]);
-                } else {
-                    live.push_midi(message);
-                }
-            },
+            move |_, message, _| router.receive(&live, message),
             (),
         )
         .map_err(|error| anyhow::anyhow!("Open {}: {}", port.name, error.kind()))
@@ -381,15 +383,7 @@ pub fn identity() -> [u8; 128] {
 
 pub fn tdx18() -> [u8; 128] {
     let mut map = identity();
-    for (input, output) in [
-        (35, 36),
-        (40, 38),
-        (22, 42),
-        (26, 46),
-        (50, 48),
-        (47, 45),
-        (43, 41),
-    ] {
+    for (input, output) in [(35, 36), (22, 42), (26, 46), (50, 48), (47, 45), (43, 41)] {
         map[input] = output;
     }
     map
@@ -415,4 +409,93 @@ pub fn map_note(
         10 => slot.unwrap_or(mapped),
         _ => slot.take().unwrap_or(mapped),
     }
+}
+
+// These two destinations are actions, never MIDI note numbers on the wire.
+pub const CHOKE_LEFT: u8 = 128;
+pub const CHOKE_RIDE: u8 = 129;
+
+pub struct PadRouter {
+    held: [[Option<u8>; 128]; 16],
+    last_cymbal: [Option<u8>; 16],
+    pressure_target: [Option<u8>; 16],
+}
+
+impl Default for PadRouter {
+    fn default() -> Self {
+        Self {
+            held: [[None; 128]; 16],
+            last_cymbal: [None; 16],
+            pressure_target: [None; 16],
+        }
+    }
+}
+
+impl PadRouter {
+    pub fn receive(&mut self, live: &LiveDrums, message: &[u8]) {
+        let Some(&status) = message.first() else {
+            return;
+        };
+        let channel = status & 15;
+        let ch = channel as usize;
+        match *message {
+            [_, note, value] if note < 128 && matches!(status >> 4, 8..=10) => {
+                let dest = map_note(live, &mut self.held, status, note, value);
+                if matches!(dest, CHOKE_LEFT | CHOKE_RIDE) {
+                    let cymbal = if dest == CHOKE_LEFT { 49 } else { 51 };
+                    let pressure = if status >> 4 == 8 || value == 0 {
+                        0
+                    } else {
+                        127
+                    };
+                    live.push_midi(&[0xa0 | channel, cymbal, pressure]);
+                    return;
+                }
+                if status >> 4 == 9 && value > 0 && matches!(dest, 49 | 51 | 53 | 59 | 57 | 52 | 55)
+                {
+                    self.last_cymbal[ch] = Some(dest);
+                }
+                live.push_midi(&[status, dest, value]);
+            }
+            [_, pressure] if status >> 4 == 13 => {
+                // Channel pressure carries no note. Pair its release with the same cymbal.
+                let target = if pressure == 0 {
+                    self.pressure_target[ch].take()
+                } else {
+                    let target = self.pressure_target[ch].or(self.last_cymbal[ch]);
+                    self.pressure_target[ch] = target;
+                    target
+                };
+                if let Some(note) = target {
+                    live.push_midi(&[0xa0 | channel, note, pressure]);
+                } else {
+                    live.push_midi(message);
+                }
+            }
+            _ => live.push_midi(message),
+        }
+    }
+}
+
+pub fn load_map(bytes: &[u8]) -> Option<[u8; 128]> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Current { targets: Vec<u8> },
+        Legacy(Vec<u8>),
+    }
+    let (values, old) = match serde_json::from_slice(bytes).ok()? {
+        Saved::Current { targets } => (targets, false),
+        Saved::Legacy(values) => (values, true),
+    };
+    let mut map: [u8; 128] = values.try_into().ok()?;
+    if map.iter().any(|&n| n > CHOKE_RIDE) {
+        return None;
+    }
+    let mut legacy = tdx18();
+    legacy[40] = 38;
+    if old && map == legacy {
+        map = tdx18();
+    }
+    Some(map)
 }
