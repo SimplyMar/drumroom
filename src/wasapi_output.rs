@@ -20,6 +20,7 @@ impl ExclusiveOutput {
         name: String,
         transport: Arc<Transport>,
         bus: OutputBus,
+        failed_frames: u32,
         report_error: impl Fn(String) + Send + 'static,
     ) -> Result<(Self, u32)> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -28,11 +29,35 @@ impl ExclusiveOutput {
         let worker = thread::Builder::new()
             .name("Drumroom WASAPI".into())
             .spawn(move || {
-                let result = render_device(&name, transport, bus, &stopping, &ready);
+                let mut started = false;
+                let periods: &[i64] = if bus == OutputBus::Second || failed_frames >= 256 {
+                    &[100_000]
+                } else if failed_frames > 0 {
+                    &[53_333, 100_000]
+                } else {
+                    &[0, 53_333, 100_000]
+                };
+                let mut result = Ok(());
+                for &period in periods {
+                    result = render_device(
+                        &name,
+                        transport.clone(),
+                        bus,
+                        &stopping,
+                        &ready,
+                        period,
+                        &mut started,
+                    );
+                    if started || result.is_ok() {
+                        break;
+                    }
+                }
                 if let Err(error) = result {
                     let error = format!("{error:#}");
-                    if ready.try_send(Err(error.clone())).is_err() {
+                    if started {
                         report_error(error);
+                    } else {
+                        let _ = ready.send(Err(error));
                     }
                 }
             })?;
@@ -44,6 +69,10 @@ impl ExclusiveOutput {
             .recv()
             .context("Audio thread stopped before opening")?
             .map_err(|error| anyhow!("{error}"))?;
+        anyhow::ensure!(
+            frames > failed_frames,
+            "Driver could not increase its audio buffer"
+        );
         Ok((stream, frames))
     }
 }
@@ -63,6 +92,8 @@ fn render_device(
     bus: OutputBus,
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<u32, String>>,
+    desired_period: i64,
+    started: &mut bool,
 ) -> Result<()> {
     initialize_mta().ok()?;
     let collection = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
@@ -70,48 +101,41 @@ fn render_device(
     let format = WaveFormat::new(16, 16, SampleType::Int, 48_000, 2, None).to_waveformatex()?;
     let mut client = device.get_iaudioclient()?;
     let (_, minimum) = client.get_device_period()?;
-    let desired_period = if bus == OutputBus::Main {
-        53_333
-    } else {
-        100_000
-    };
+
     let period =
         client.calculate_aligned_period_near(minimum.max(desired_period), Some(128), &format)?;
     let mode = StreamMode::EventsExclusive { period_hns: period };
-    if client
-        .initialize_client(&format, Direction::Render, mode, None)
-        .is_err()
-    {
-        client = device.get_iaudioclient()?;
-        client.initialize_client(
-            &format,
-            Direction::Render,
-            StreamMode::EventsExclusive {
-                period_hns: desired_period.max(100_000),
-            },
-            None,
-        )?;
-    }
+    client.initialize_client(&format, Direction::Render, mode, None)?;
     let frames = client.get_buffer_size()?;
     let event = client.set_get_eventhandle()?;
     let output = client.get_audiorenderclient()?;
     let mut samples = vec![0i16; frames as usize * 2];
-    let mut bytes = vec![0; samples.len() * 2];
+
     let mut render = output_renderer(2, 48_000, transport, bus);
-    output.write_to_device(&bytes, None)?;
+    output.write_to_device(bytemuck::cast_slice(&samples), None)?;
     client.start_stream()?;
+    // A successful Start alone does not prove the driver delivers callbacks.
+    for _ in 0..(4800 / frames.max(1)).max(12) {
+        if let Err(error) = event.wait_for_event(350) {
+            let _ = client.stop_stream();
+            return Err(error).context("WASAPI startup timeout");
+        }
+        output.write_to_device(bytemuck::cast_slice(&samples), None)?;
+    }
+    *started = true;
     let _ = ready.send(Ok(frames));
+    let mut callbacks = 0u64;
     let result = (|| -> Result<()> {
         while !stop.load(Relaxed) {
-            event.wait_for_event(200)?;
+            event
+                .wait_for_event(200)
+                .with_context(|| format!("WASAPI callback timeout after {callbacks} buffers"))?;
+            callbacks += 1;
             if stop.load(Relaxed) {
                 break;
             }
             render(&mut samples);
-            for (&sample, bytes) in samples.iter().zip(bytes.chunks_exact_mut(2)) {
-                bytes.copy_from_slice(&sample.to_le_bytes());
-            }
-            output.write_to_device(&bytes, None)?;
+            output.write_to_device(bytemuck::cast_slice(&samples), None)?;
         }
         Ok(())
     })();

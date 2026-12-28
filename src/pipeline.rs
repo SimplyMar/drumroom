@@ -217,7 +217,7 @@ fn worker(subcommand: &str) -> Result<Command> {
     };
     ensure!(
         python.is_file(),
-        "Local AI worker missing. Run setup-worker.ps1 from the studio project."
+        "Local AI worker missing. Open Drumroom > Set up or repair local AI from the Start menu."
     );
     let mut cmd = command(python);
     cmd.arg("-u")
@@ -485,7 +485,7 @@ pub fn process(source: &Source, settings: Settings, report: &Reporter) -> Result
             status(
                 report,
                 "Demucs",
-                format!("Separating four stems on CUDA with {model}"),
+                format!("Separating four stems with {model}"),
             );
             let mut cmd = worker("separate")?;
             cmd.arg(&demucs_input)

@@ -33,7 +33,9 @@ def structure_package():
 def device():
     import torch
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable. Run setup-worker.ps1 with an NVIDIA driver installed.")
+        print("Using CPU. Song preparation can take longer.", flush=True)
+        torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2) // 2)))
+        return "cpu"
     print("CUDA:", torch.cuda.get_device_name(0), flush=True)
     return "cuda"
 
@@ -92,7 +94,7 @@ def provision():
                 shutil.copyfileobj(source, output)
             partial.replace(target)
     PiperVoice.load(VOICE)
-    print("CUDA worker and local model files are ready", flush=True)
+    print("Audio worker and local model files are ready", flush=True)
 
 
 def separate(source, directory, model):
@@ -190,7 +192,8 @@ def analyze(source, stems, rhythm, output):
             rows.append({"start": float(section.start), "end": float(section.end),
                          "label": label, "confidence": strength if np.isfinite(strength) else None})
     del features
-    torch.cuda.empty_cache()
+    if gpu == "cuda":
+        torch.cuda.empty_cache()
     beats, downbeats = beat_grid(source, rhythm, gpu)
     output.write_text(json.dumps({
         "beats": [float(t) for t in beats],

@@ -1,6 +1,6 @@
 [package]
 name = "drumroom"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -21,4 +21,5 @@ crossbeam-queue = "0.3.12"
 vst3-host = { version = "0.11.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+bytemuck = "1"
 wasapi = "0.28.0"

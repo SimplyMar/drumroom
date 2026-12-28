@@ -24,6 +24,7 @@ struct Instrument {
 }
 
 pub struct LiveDrums {
+    builtin: Mutex<crate::kit::Kit>,
     loaded: ArcSwapOption<Instrument>,
     midi: ArrayQueue<MidiEvent>,
     second: ArrayQueue<Frame>,
@@ -41,6 +42,7 @@ pub struct LiveDrums {
 impl LiveDrums {
     pub fn new() -> Self {
         Self {
+            builtin: Mutex::default(),
             loaded: ArcSwapOption::empty(),
             midi: ArrayQueue::new(MIDI_CAPACITY),
             second: ArrayQueue::new(SECOND_CAPACITY),
@@ -56,29 +58,40 @@ impl LiveDrums {
         }
     }
 
-    pub fn loaded(&self) -> bool {
-        self.loaded.load().is_some()
-    }
-
     pub fn push_midi(&self, bytes: &[u8]) {
         let Some(event) = MidiEvent::from_midi_bytes(bytes) else {
             return;
         };
-        if let MidiEvent::NoteOn { note, velocity, .. } = event {
+        if let MidiEvent::NoteOn { note, velocity, .. } = event
+            && velocity > 0
+        {
             self.last_note
                 .store((u32::from(note) << 8) | u32::from(velocity), Relaxed);
             self.input_hits.fetch_add(1, Relaxed);
         }
-        if self.loaded() {
-            let _ = self.midi.force_push(event);
-        }
+        let _ = self.midi.force_push(event);
     }
 
     pub fn render(&self, out: &mut [Frame], rate: u32, solo: bool) {
         out.fill([0.0; 2]);
         let loaded = self.loaded.load();
         let mut peak = 0.0_f32;
-        if let Some(instrument) = loaded.as_ref()
+        if loaded.is_none() {
+            if let Ok(mut kit) = self.builtin.try_lock() {
+                for event in std::iter::from_fn(|| self.midi.pop()).take(MIDI_CAPACITY) {
+                    if let MidiEvent::NoteOn { note, velocity, .. } = event {
+                        kit.hit(note, velocity, rate);
+                    }
+                }
+                let gain = if solo || self.muted.load(Relaxed) {
+                    0.
+                } else {
+                    f32::from_bits(self.gain.load(Relaxed))
+                };
+                kit.mix(out, gain);
+                peak = out.iter().flatten().fold(0.0_f32, |p, v| p.max(v.abs()));
+            }
+        } else if let Some(instrument) = loaded.as_ref()
             && instrument.rate == rate
             && !self.render_failed.load(Relaxed)
             && let Ok(mut plugin) = instrument.plugin.try_lock()
@@ -123,7 +136,7 @@ impl LiveDrums {
         self.peak
             .store(peak.max(previous * 0.90).to_bits(), Relaxed);
 
-        if self.second_active.load(Relaxed) && self.route[1].load(Relaxed) && loaded.is_some() {
+        if self.second_active.load(Relaxed) && self.route[1].load(Relaxed) {
             for &frame in out.iter() {
                 let _ = self.second.force_push(frame);
             }
@@ -231,6 +244,10 @@ impl DrumKit {
 
     pub fn close(&mut self, live: &LiveDrums) {
         live.loaded.store(None);
+        live.render_failed.store(false, Relaxed);
+        if let Ok(mut kit) = live.builtin.lock() {
+            *kit = Default::default();
+        }
         while live.midi.pop().is_some() {}
         live.clear_second();
         self.editor.close();

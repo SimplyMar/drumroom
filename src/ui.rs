@@ -234,6 +234,7 @@ impl Studio {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .flatten();
         if let Err(error) = audio::requested_output(preferred.as_deref())
+            .or_else(|_| audio::requested_output(None))
             .and_then(|output| app.switch_output(&cc.egui_ctx, output))
         {
             app.audio_error = Some(format!("{error:#}"));
@@ -248,8 +249,28 @@ impl Studio {
     }
 
     fn switch_output(&mut self, ctx: &egui::Context, output: OutputDevice) -> anyhow::Result<()> {
+        self.reopen_output(ctx, output, 0)
+    }
+
+    fn reopen_output(
+        &mut self,
+        ctx: &egui::Context,
+        output: OutputDevice,
+        failed_frames: u32,
+    ) -> anyhow::Result<()> {
         self.state.stop_sound_check();
-        if self.low_latency && self.stream.is_some() && self.device == output.name {
+        if self.low_latency
+            && self
+                .second_output
+                .as_ref()
+                .is_some_and(|(name, _)| *name == output.name)
+        {
+            self.disconnect_second_output();
+        }
+        #[cfg(windows)]
+        if matches!(self.stream, Some(PlaybackStream::Exclusive { .. }))
+            && self.device == output.name
+        {
             return Ok(());
         }
         let (tx, events) = mpsc::channel();
@@ -266,6 +287,7 @@ impl Studio {
                     output.name.clone(),
                     self.state.clone(),
                     OutputBus::Main,
+                    failed_frames,
                     report_error.clone(),
                 ) {
                     Ok((stream, frames)) => {
@@ -341,6 +363,7 @@ impl Studio {
                     output.name.clone(),
                     self.state.clone(),
                     OutputBus::Second,
+                    0,
                     report_error.clone(),
                 ) {
                     Ok((stream, frames)) => {
@@ -392,13 +415,63 @@ impl Studio {
         });
     }
 
+    fn output_mode(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        if ui
+            .checkbox(&mut self.low_latency, "Low latency · exclusive access")
+            .on_hover_text("Turn off to hear other apps or if audio crackles.")
+            .changed()
+        {
+            let base = pipeline::root();
+            let pref = base.join("shared-output");
+            let result = if self.low_latency {
+                std::fs::remove_file(pref).or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })
+            } else {
+                std::fs::create_dir_all(&base).and_then(|_| std::fs::write(pref, b"shared"))
+            };
+            if let Err(error) = result {
+                self.notice = format!("Cannot save audio mode: {error}");
+            }
+            let name = self.device.clone();
+            let second = self.second_output.as_ref().map(|(name, _)| name.clone());
+            self.disconnect_second_output();
+            self.stream = None;
+            if let Err(e) = audio::requested_output(Some(&name))
+                .or_else(|_| audio::requested_output(None))
+                .and_then(|device| self.switch_output(ui.ctx(), device))
+            {
+                self.state.playing.store(false, Relaxed);
+                self.state.live.main_rate.store(0, Relaxed);
+                self.audio_error = Some(e.to_string());
+            } else if let Some(name) = second
+                && name != self.device
+                && let Err(e) = audio::requested_output(Some(&name))
+                    .and_then(|device| self.switch_second_output(ui.ctx(), device))
+            {
+                self.notice = format!("Second output unavailable: {e}");
+            }
+        }
+        if matches!(self.stream, Some(PlaybackStream::Shared { .. })) {
+            ui.label(format!(
+                "Shared · {} Hz",
+                self.state.live.main_rate.load(Relaxed)
+            ));
+        }
+    }
     fn output_menu(&mut self, ui: &mut Ui) {
         let menu = ui.menu_button("Output", |ui| {
             ui.label(format!("Main: {}", self.device));
+            self.output_mode(ui);
             #[cfg(windows)]
             if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
                 ui.label(format!(
-                    "WASAPI exclusive: {frames} frames ({:.1} ms)",
+                    "WASAPI exclusive · {frames} frames · {:.1} ms buffer",
                     f64::from(*frames) / 48.0
                 ));
             }
@@ -429,7 +502,7 @@ impl Studio {
             if let Some((_, PlaybackStream::Exclusive { frames, .. })) = self.second_output.as_ref()
             {
                 ui.label(format!(
-                    "WASAPI exclusive: {frames} frames ({:.1} ms)",
+                    "WASAPI exclusive · {frames} frames · {:.1} ms buffer",
                     f64::from(*frames) / 48.0
                 ));
             }
@@ -476,10 +549,10 @@ impl Studio {
             if disconnect {
                 self.disconnect_second_output();
             }
-            if let Some(device) = selected {
-                if let Err(error) = self.switch_second_output(ui.ctx(), device) {
-                    self.notice = format!("Could not open second output: {error:#}");
-                }
+            if let Some(device) = selected
+                && let Err(error) = self.switch_second_output(ui.ctx(), device)
+            {
+                self.notice = format!("Could not open second output: {error:#}");
             }
             ui.separator();
             self.sound_check(ui);
@@ -877,7 +950,7 @@ impl Studio {
         self.next_autosave = Instant::now() + AUTOSAVE_INTERVAL;
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, ctx: &egui::Context) {
         if let Some(error) = self.library.errors.try_iter().last() {
             self.library_error = Some(error);
         }
@@ -962,6 +1035,21 @@ impl Studio {
             self.notice = format!("Second output disconnected: {error}");
         }
         if let Ok(error) = self.audio_events.try_recv() {
+            #[cfg(windows)]
+            if let Some(PlaybackStream::Exclusive { frames, .. }) = self.stream.as_ref() {
+                let failed = *frames;
+                self.stream = None;
+                self.low_latency = failed < 480;
+                if audio::requested_output(Some(&self.device))
+                    .and_then(|device| self.reopen_output(ctx, device, failed))
+                    .is_ok()
+                {
+                    if matches!(self.stream, Some(PlaybackStream::Shared { .. })) {
+                        self.notice = format!("Switched to shared audio: {error}");
+                    }
+                    return;
+                }
+            }
             self.state.stop_sound_check();
             self.state.playing.store(false, Relaxed);
             self.stream = None;
@@ -2409,6 +2497,9 @@ impl Studio {
                 {
                     self.open_demo();
                 }
+                if !returning && !compact {
+                    ui.label(RichText::new("Play without a song · Open Drums to test the built-in kit or connect MIDI.").color(ACCENT));
+                }
                 ui.add_space(12.0);
                 if returning {
                     ui.allocate_ui_with_layout(
@@ -2575,7 +2666,7 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.receive(ctx);
         self.drums.tick(ctx);
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.state.stop_sound_check();

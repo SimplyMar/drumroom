@@ -6,6 +6,7 @@ mod export;
 mod grid;
 mod instrument;
 mod instrument_ui;
+mod kit;
 mod library;
 mod pipeline;
 mod project;
@@ -62,12 +63,14 @@ fn main() -> Result<()> {
         None
     };
     let demo = arguments.first().is_some_and(|arg| arg == "--demo");
-    let low_latency = arguments.iter().any(|arg| arg == "--low-latency");
+    let low_latency = !arguments.iter().any(|arg| arg == "--shared")
+        && (arguments.iter().any(|arg| arg == "--low-latency")
+            || !pipeline::root().join("shared-output").exists());
     eframe::run_native(
         "Drumroom",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1250.0, 730.0])
+                .with_inner_size([1250.0, 760.0])
                 .with_min_inner_size([1060.0, 740.0]),
             renderer: eframe::Renderer::Glow,
             ..Default::default()
@@ -76,3 +79,6 @@ fn main() -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
+
+#[cfg(test)]
+mod checks;

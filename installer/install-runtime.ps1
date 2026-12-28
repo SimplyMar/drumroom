@@ -6,11 +6,11 @@ $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = Split-Path -Parent $PSScriptRoot
 $tools = Join-Path $root 'tools'
-$logs = Join-Path $env:LOCALAPPDATA 'Drumless IEM Studio'
+$logs = Join-Path $env:LOCALAPPDATA 'Drumroom'
 New-Item -ItemType Directory -Force -Path $tools, $logs | Out-Null
 Start-Transcript -Path (Join-Path $logs 'runtime-setup.log') | Out-Null
 
-$staging = Join-Path ([IO.Path]::GetTempPath()) ('drumless-' + [guid]::NewGuid())
+$staging = Join-Path ([IO.Path]::GetTempPath()) ('drumroom-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $staging | Out-Null
 
 function Install-Tool {

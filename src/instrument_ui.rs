@@ -144,86 +144,7 @@ impl DrumPanel {
                 ui.label("Waiting for a MIDI hit");
             }
             ui.separator();
-            if let Some(kit) = &mut self.kit {
-                ui.label("Steven Slate Drums 5.5");
-                ui.horizontal(|ui| {
-                    if ui.button("Open kit editor").clicked()
-                        && let Err(error) = kit.open_editor()
-                    {
-                        self.message = format!("{error:#}");
-                    }
-                    if ui.button("Save kit").clicked() {
-                        self.message = match kit.save() {
-                            Ok(()) => "SSD kit saved".into(),
-                            Err(error) => format!("{error:#}"),
-                        };
-                    }
-                });
-                let unload = ui
-                    .horizontal(|ui| {
-                        for (label, note) in [("Kick", 36), ("Snare", 38), ("Hi-hat", 42)] {
-                            if ui
-                                .add_enabled(self.test.is_none(), egui::Button::new(label))
-                                .on_hover_text(format!("Send a synthetic MIDI note for {label}"))
-                                .clicked()
-                            {
-                                let now = Instant::now();
-                                self.live.peak.store(0, Relaxed);
-                                self.test = Some(NoteTest {
-                                    note,
-                                    label,
-                                    release: Some(now + Duration::from_millis(140)),
-                                    until: now + Duration::from_millis(900),
-                                    peak: 0.0,
-                                });
-                                self.live.push_midi(&[0x99, note, 100]);
-                                self.message = format!("Sending MIDI note {note}");
-                            }
-                        }
-                        ui.button("Unload").clicked()
-                    })
-                    .inner;
-                if unload {
-                    self.close();
-                    return;
-                }
-                let mut db = audio::db(f32::from_bits(self.live.gain.load(Relaxed))).max(-60.0);
-                if ui
-                    .add(egui::Slider::new(&mut db, -60.0..=6.0).suffix(" dB"))
-                    .changed()
-                {
-                    let gain = if db <= -60.0 {
-                        0.0
-                    } else {
-                        10.0_f32.powf(db / 20.0)
-                    };
-                    self.live.gain.store(gain.to_bits(), Relaxed);
-                }
-                ui.horizontal(|ui| {
-                    for (label, value) in [
-                        ("Mute", &self.live.muted),
-                        ("Main", &self.live.route[0]),
-                        ("Second", &self.live.route[1]),
-                    ] {
-                        let mut checked = value.load(Relaxed);
-                        if ui.checkbox(&mut checked, label).changed() {
-                            value.store(checked, Relaxed);
-                        }
-                    }
-                });
-            } else if ui.button("Load SSD 5.5 Free").clicked() {
-                match DrumKit::open_ssd(&self.live) {
-                    Ok(mut kit) => {
-                        self.message = match kit.open_editor() {
-                            Ok(()) => "Choose a kit in the SSD editor, then save it here.".into(),
-                            Err(error) => format!("SSD loaded. Editor: {error:#}"),
-                        };
-                        self.kit = Some(kit);
-                        ui.close_menu();
-                    }
-                    Err(error) => self.message = format!("{error:#}"),
-                }
-            }
+            self.kit_controls(ui);
             if self.live.render_failed.load(Relaxed) {
                 ui.colored_label(
                     Color32::LIGHT_RED,
@@ -236,6 +157,94 @@ impl DrumPanel {
         });
     }
 
+    fn kit_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(kit) = &mut self.kit {
+            ui.label("Steven Slate Drums 5.5");
+            ui.horizontal(|ui| {
+                if ui.button("Open kit editor").clicked()
+                    && let Err(error) = kit.open_editor()
+                {
+                    self.message = format!("{error:#}");
+                }
+                if ui.button("Save kit").clicked() {
+                    self.message = match kit.save() {
+                        Ok(()) => "SSD kit saved".into(),
+                        Err(error) => format!("{error:#}"),
+                    };
+                }
+            });
+            if ui.button("Switch to built-in kit").clicked() {
+                self.close();
+                return;
+            }
+        } else {
+            ui.strong("Studio kit · Built in");
+            ui.hyperlink_to("Install SSD 5.5 Free via Slate", SLATE_GUIDE);
+            const SLATE_GUIDE: &str = "https://support.stevenslatedrums.com/hc/en-us/articles/360043323793-How-to-install-SSD5-5-Free-on-Windows-using-the-Slate-Audio-Center";
+            if ui.button("Load SSD 5.5 Free").clicked() {
+                match DrumKit::open_ssd(&self.live) {
+                    Ok(mut kit) => {
+                        self.message = match kit.open_editor() {
+                            Ok(()) => "Choose a kit in the SSD editor, then save it here.".into(),
+                            Err(error) => format!("SSD loaded. Editor: {error:#}"),
+                        };
+                        self.kit = Some(kit);
+                        ui.close_menu();
+                    }
+                    Err(error) => self.message = format!("{error:#}"),
+                }
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (label, note) in [("Kick", 36), ("Snare", 38), ("Hi-hat", 42)] {
+                if ui
+                    .add_enabled(self.test.is_none(), egui::Button::new(label))
+                    .on_hover_text(format!("Send a synthetic MIDI note for {label}"))
+                    .clicked()
+                {
+                    let now = Instant::now();
+                    self.live.peak.store(0, Relaxed);
+                    self.test = Some(NoteTest {
+                        note,
+                        label,
+                        release: Some(now + Duration::from_millis(140)),
+                        until: now + Duration::from_millis(900),
+                        peak: 0.0,
+                    });
+                    self.live.push_midi(&[0x99, note, 100]);
+                    self.message = format!("Sending MIDI note {note}");
+                }
+            }
+        });
+        let mut db = audio::db(f32::from_bits(self.live.gain.load(Relaxed))).max(-60.0);
+        if ui
+            .add(egui::Slider::new(&mut db, -60.0..=6.0).suffix(" dB"))
+            .changed()
+        {
+            let gain = if db <= -60.0 {
+                0.0
+            } else {
+                10.0_f32.powf(db / 20.0)
+            };
+            self.live.gain.store(gain.to_bits(), Relaxed);
+        }
+        ui.horizontal(|ui| {
+            for (label, value) in [
+                ("Mute", &self.live.muted),
+                ("Main", &self.live.route[0]),
+                ("Second", &self.live.route[1]),
+            ] {
+                let mut checked = value.load(Relaxed);
+                if ui.checkbox(&mut checked, label).changed() {
+                    value.store(checked, Relaxed);
+                    if label == "Second" {
+                        self.live.clear_second();
+                    }
+                }
+            }
+        });
+    }
     pub fn tick(&mut self, ctx: &egui::Context) {
         if let Some(kit) = &mut self.kit {
             match kit.service_editor() {
@@ -243,26 +252,26 @@ impl DrumPanel {
                 Err(error) => self.message = format!("SSD editor: {error:#}"),
                 Ok(false) => {}
             }
-            let now = Instant::now();
-            if let Some(test) = &mut self.test {
-                if test.release.is_some_and(|off| now >= off) {
-                    self.live.push_midi(&[0x89, test.note, 0]);
-                    test.release = None;
-                }
-                test.peak = test.peak.max(f32::from_bits(self.live.peak.load(Relaxed)));
-                if now >= test.until {
-                    self.message = if test.peak > 0.0001 {
-                        format!("Test {} · {:.1} dBFS", test.label, audio::db(test.peak))
-                    } else {
-                        format!(
-                            "{} was silent. Load a kit in SSD and check mute and solo.",
-                            test.label
-                        )
-                    };
-                    self.test = None;
+        }
+        let now = Instant::now();
+        if let Some(test) = &mut self.test {
+            if test.release.is_some_and(|off| now >= off) {
+                self.live.push_midi(&[0x89, test.note, 0]);
+                test.release = None;
+            }
+            test.peak = test.peak.max(f32::from_bits(self.live.peak.load(Relaxed)));
+            if now >= test.until {
+                self.message = if test.peak > 0.0001 {
+                    format!("Test {} · {:.1} dBFS", test.label, audio::db(test.peak))
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(25));
-                }
+                    format!(
+                        "{} was silent. Check output, kit, mute and solo.",
+                        test.label
+                    )
+                };
+                self.test = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(25));
             }
         }
     }

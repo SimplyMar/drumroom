@@ -55,7 +55,7 @@ pub fn render(source: Arc<Session>, percent: u8, report: &Reporter) -> Result<Pr
     let mut writer = BufWriter::with_capacity(256 * 1024, File::create(&input)?);
     let mut packed = [0u8; FRAME_BYTES];
     for frame in 0..source.frames {
-        for (&stem, bytes) in STEMS.iter().zip(packed.chunks_exact_mut(8)) {
+        for (&stem, bytes) in STEMS.iter().zip(packed.as_chunks_mut::<8>().0) {
             let [left, right] = source.tracks[stem].get(frame).copied().unwrap_or([0.0; 2]);
             bytes[..4].copy_from_slice(&left.to_le_bytes());
             bytes[4..].copy_from_slice(&right.to_le_bytes());
