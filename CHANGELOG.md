@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3
+
+- Choose an installed ASIO driver in **Output** and save the sample rate and buffer size. Drumroom uses the first stereo pair and can fall back to Windows shared audio.
+- See the actual buffer duration, estimated output latency, slow renders, long callback gaps and driver alerts.
+
 ## 0.4.1
 
 - Save applied beat anchors, grid shift, and first downbeat in the `.iem` session. Reopen **Edit beat grid** to adjust them and render again.
